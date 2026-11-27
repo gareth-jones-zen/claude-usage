@@ -1,0 +1,7 @@
+<Solution>
+  <Project Path="src/ClaudeUsage/ClaudeUsage.csproj" />
+  <Project Path="src/ClaudeUsage.Console/ClaudeUsage.Console.csproj" />
+  <Project Path="src/ClaudeUsage.Background/ClaudeUsage.Background.csproj" />
+
+  <Project Path="tests/ClaudeUsage.Tests/ClaudeUsage.Tests.csproj" />
+</Solution>

@@ -1,0 +1,7 @@
+# The ccusage binary shipped in this tool's release zip (https://github.com/ccusage/ccusage, MIT). The release
+# workflow and scripts/get-ccusage.ps1 download exactly this tarball from npm and check it against `integrity`
+# (npm's own SHA-512) before anything is unpacked. `claude-usage upstream` says when npm has a newer one.
+package = "@ccusage/ccusage-win32-x64"
+version = "20.1.2"
+tarball = "https://registry.npmjs.org/@ccusage/ccusage-win32-x64/-/ccusage-win32-x64-20.1.2.tgz"
+integrity = "sha512-6DBHChdGkQgVbYv7GxGmKjhufNesNRC7yMlWRFYOtP9TicJIYyN2q1LsM+IiMQlfc365lsQft4C5M/RCun2Oow=="

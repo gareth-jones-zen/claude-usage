@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>claude-usage</AssemblyName>
+    <RootNamespace>ClaudeUsage</RootNamespace>
+    <PublishAot>true</PublishAot>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\ClaudeUsage\ClaudeUsage.csproj" />
+  </ItemGroup>
+</Project>
