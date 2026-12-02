@@ -25,8 +25,15 @@ public static class Ccusage
     public const string ExeName = "ccusage.exe";
     private static readonly CultureInfo En = CultureInfo.InvariantCulture;
 
-    /// <summary>Starts a program and waits for it (three minutes at most), with extra environment variables.</summary>
-    public static ProcessResult Start(string exe, IReadOnlyList<string> args, IReadOnlyDictionary<string, string> environment)
+    /// <summary>How long a call with ccusage's built-in prices may take.</summary>
+    public static readonly TimeSpan OfflineTimeout = TimeSpan.FromMinutes(3);
+
+    /// <summary>How long a call that fetches prices may take before it's tried with the built-in ones: a fetch that
+    /// hangs (a network still coming up at logon) mustn't use up the task's five minutes.</summary>
+    public static readonly TimeSpan FetchedTimeout = TimeSpan.FromSeconds(60);
+
+    /// <summary>Starts a program and waits for it (<paramref name="timeout"/> at most), with extra environment variables.</summary>
+    public static ProcessResult Start(string exe, IReadOnlyList<string> args, IReadOnlyDictionary<string, string> environment, TimeSpan timeout)
     {
         var start = new ProcessStartInfo(exe)
         {
@@ -44,7 +51,7 @@ public static class Ccusage
         using var process = Process.Start(start) ?? throw new InvalidOperationException($"Couldn't start {exe}.");
         var output = process.StandardOutput.ReadToEndAsync();
         var errors = process.StandardError.ReadToEndAsync();
-        if (!process.WaitForExit(TimeSpan.FromMinutes(3)))
+        if (!process.WaitForExit(timeout))
         {
             try
             {
@@ -54,7 +61,7 @@ public static class Ccusage
             {
                 // it ended by itself
             }
-            throw new TimeoutException($"{Path.GetFileName(exe)} {string.Join(" ", args)} didn't finish in three minutes.");
+            throw new TimeoutException($"{Path.GetFileName(exe)} {string.Join(" ", args)} didn't finish in {timeout.TotalSeconds:0} s.");
         }
         return new ProcessResult(process.ExitCode, output.GetAwaiter().GetResult(), errors.GetAwaiter().GetResult());
     }
@@ -71,10 +78,16 @@ public static class Ccusage
         return environment;
     }
 
-    /// <summary>The arguments for one period's sessions (both days included).</summary>
-    public static string[] SessionArgs(DateOnly from, DateOnly to, bool offline)
+    /// <summary>The arguments for one period's sessions (both days included). With <paramref name="zone"/>, ccusage
+    /// decides each message's day in that zone, not the system's.</summary>
+    public static string[] SessionArgs(DateOnly from, DateOnly to, bool offline, string? zone = null)
     {
         var args = new List<string> { "claude", "session", "--json", "--since", from.ToString("yyyyMMdd", En), "--until", to.ToString("yyyyMMdd", En) };
+        if (zone is not null)
+        {
+            args.Add("--timezone");
+            args.Add(zone);
+        }
         if (offline)
             args.Add("--offline");
         return [.. args];
@@ -231,8 +244,10 @@ public static class Report
 
     private static double Money(double value) => Math.Round(value, 2, MidpointRounding.AwayFromZero);
 
-    /// <summary>One period (a month, or a day) from its sessions. <paramref name="info"/> says how a session was started.</summary>
-    public static JsonObject Period(Config config, string label, IReadOnlyList<SessionCost> sessions, Func<SessionCost, SessionInfo> info)
+    /// <summary>One period (a month, a day, a week) from its sessions. <paramref name="info"/> says how a session was
+    /// started; <paramref name="header"/>'s fields go after "period" (a week's from and to, say).</summary>
+    public static JsonObject Period(Config config, string label, IReadOnlyList<SessionCost> sessions, Func<SessionCost, SessionInfo> info,
+        IEnumerable<KeyValuePair<string, JsonNode?>>? header = null)
     {
         var total = new Sum();
         var kinds = new SortedDictionary<string, Sum>(StringComparer.Ordinal);
@@ -251,15 +266,20 @@ public static class Report
             Bucket(entrypoints, about.Entrypoint).Add(session.Cost, session.Tokens, kind);
             if (group == Config.OtherGroup)
                 Bucket(other, about.Folder).Add(session.Cost, session.Tokens, kind);
+            // A session is one kind, so a model's cost splits as its sessions do.
             foreach (var model in session.Models)
-                Bucket(models, model.Model).Add(model.Cost, model.Tokens, session: false);
+                Bucket(models, model.Model).Add(model.Cost, model.Tokens, kind, session: false);
         }
+        // Shares are of the models' costs summed, so they add up to 1 (to rounding).
+        var modelsCost = models.Values.Sum(m => m.Cost);
 
         JsonObject Row(string key, string name, Sum sum, bool split)
         {
             var row = new JsonObject { [key] = name, ["cost"] = Money(sum.Cost), ["tokens"] = sum.Tokens };
             if (key != "model")
                 row["sessions"] = sum.Sessions;
+            else
+                row["share"] = Share(sum.Cost, modelsCost);
             if (split)
             {
                 row[Interactive] = Money(sum.Interactive);
@@ -270,22 +290,36 @@ public static class Report
         JsonArray Rows(string key, IEnumerable<KeyValuePair<string, Sum>> from, bool split, int take = int.MaxValue) =>
             new([.. from.OrderByDescending(p => p.Value.Cost).ThenBy(p => p.Key, StringComparer.Ordinal).Take(take).Select(p => (JsonNode)Row(key, p.Key, p.Value, split))]);
 
-        return new JsonObject
-        {
-            ["period"] = label,
-            ["cost"] = Money(total.Cost),
-            ["tokens"] = total.Tokens,
-            ["sessions"] = total.Sessions,
-            [Interactive] = Money(total.Interactive),
-            [Unattended] = Money(total.Unattended),
-            ["by_kind"] = Rows("kind", kinds, false),
-            ["by_group"] = Rows("group", groups, true),
-            ["by_entrypoint"] = Rows("entrypoint", entrypoints, false),
-            ["by_model"] = Rows("model", models, false),
-            // The folders nothing groups, biggest first: what to write a [[group]] for.
-            ["other_folders"] = Rows("folder", other, false, 15),
-        };
+        var period = new JsonObject { ["period"] = label };
+        foreach (var (key, value) in header ?? [])
+            period[key] = value;
+        period["cost"] = Money(total.Cost);
+        period["tokens"] = total.Tokens;
+        period["sessions"] = total.Sessions;
+        period[Interactive] = Money(total.Interactive);
+        period[Unattended] = Money(total.Unattended);
+        period["by_kind"] = Rows("kind", kinds, false);
+        period["by_group"] = Rows("group", groups, true);
+        period["by_entrypoint"] = Rows("entrypoint", entrypoints, false);
+        period["by_model"] = Rows("model", models, true);
+        // The folders nothing groups, biggest first: what to write a [[group]] for.
+        period["other_folders"] = Rows("folder", other, false, 15);
+        return period;
     }
+
+    /// <summary>A fraction of the whole, three places; 0 when the whole is nothing.</summary>
+    public static double Share(double part, double whole) =>
+        whole > 0 ? Math.Round(part / whole, 3, MidpointRounding.AwayFromZero) : 0;
+
+    /// <summary>Each model's part of a used percentage (its share of cost times the percentage), one place.</summary>
+    public static void AddUsedShares(JsonObject period, double usedPercent)
+    {
+        foreach (var row in (period["by_model"] as JsonArray ?? []).OfType<JsonObject>())
+            row["used_share"] = Math.Round((row["share"]?.GetValue<double>() ?? 0) * usedPercent, 1, MidpointRounding.AwayFromZero);
+    }
+
+    /// <summary>The last 7 days: today and the six before.</summary>
+    public static (DateOnly From, DateOnly To) WeekRange(DateOnly today) => (today.AddDays(-6), today);
 
     private static Sum Bucket<TDictionary>(TDictionary sums, string key) where TDictionary : IDictionary<string, Sum>
     {
@@ -312,7 +346,8 @@ public static class Report
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         using (var stream = File.Create(path + ".tmp"))
-        using (var writer = new Utf8JsonWriter(stream, new JsonWriterOptions { Indented = true }))
+        // Relaxed escaping: "Etc/GMT+9" and folder names stay as written (the file is read as JSON, never as HTML).
+        using (var writer = new Utf8JsonWriter(stream, new JsonWriterOptions { Indented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }))
             report.WriteTo(writer);
         File.Move(path + ".tmp", path, true);
     }

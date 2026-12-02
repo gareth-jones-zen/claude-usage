@@ -1,6 +1,27 @@
 using System.Text.Json.Nodes;
+using ClaudeHeadless;
+using WinBackground;
 
 namespace ClaudeUsage.Tests;
+
+/// <summary>A claude that's never run: it records each call and answers with canned stream-json.</summary>
+public sealed class FakeClaude : IProcessStarter
+{
+    private Func<Completed> answer = () => new Completed(1, "", "");
+    public List<(string Exe, IReadOnlyList<string> Args, string Input, string Cwd, IReadOnlyDictionary<string, string> Env, TimeSpan Timeout)> Calls { get; } = [];
+
+    public FakeClaude With(Func<Completed> answer)
+    {
+        this.answer = answer;
+        return this;
+    }
+
+    public Completed Run(string exe, IReadOnlyList<string> args, string input, string cwd, IReadOnlyDictionary<string, string> extraEnv, TimeSpan timeout)
+    {
+        Calls.Add((exe, args, input, cwd, extraEnv, timeout));
+        return answer();
+    }
+}
 
 /// <summary>A temporary folder with a settings file, a fake Claude Code folder and a fake ccusage.</summary>
 public sealed class Sandbox : IDisposable
@@ -33,19 +54,30 @@ public sealed class Sandbox : IDisposable
         "{\"name\":\"@ccusage/ccusage-win32-x64\",\"version\":\"" + version + "\",\"dist\":{\"tarball\":\"https://registry.npmjs.org/t-"
         + version + ".tgz\",\"integrity\":\"sha512-abc\"}}";
 
+    /// <summary>What the fake claude writes for the limits probe, and how often it was run.</summary>
+    public Completed ProbeAnswer { get; set; } = new(1, "", "Not logged in\n");
+    public FakeClaude Claude { get; } = new();
+    public List<TimeSpan> Timeouts { get; } = [];
+
+    public static readonly TimeZoneInfo London = TimeZoneInfo.FindSystemTimeZoneById("GMT Standard Time");
+
     public CliHost Host() => new()
     {
         Out = Out,
         Err = Err,
         Env = name => name == "LOCALAPPDATA" ? Root : name == "APPDATA" ? Root : name == "USERPROFILE" ? Root : null,
         Now = () => Now,
-        Start = (exe, args, environment) =>
+        Zone = London,
+        Start = (exe, args, environment, timeout) =>
         {
             var line = string.Join(" ", args);
             Calls.Add(line);
             Environments.Add(environment);
+            Timeouts.Add(timeout);
             return line == "--version" ? new ProcessResult(0, "ccusage 20.1.2\n", "") : Answer(line);
         },
+        FindClaude = () => @"C:\fake\claude.cmd",
+        Claude = Claude.With(() => ProbeAnswer),
         HttpGet = _ => Registry,
         Notify = (title, lines) => Notified.Add(title + ": " + string.Join(" | ", lines)),
         ProgramDir = Root,
@@ -132,7 +164,7 @@ public class ClaudeUsageTests
         Assert.Equal(0.5, kinds["unknown"], 2);
         Assert.Equal(["opus", "sonnet", "haiku"], ((JsonArray)november["by_model"]!).Select(m => (string?)m!["model"]));
         Assert.Equal(3.0, report["today"]!["cost"]!.GetValue<double>(), 2);
-        Assert.Contains("2026-11: $18.25 ($14.00 yours, $3.75 unattended) in 5 sessions; today $3.00", box.Out.ToString());
+        Assert.Contains("2026-11: $18.25 ($14.00 yours, $3.75 unattended) in 5 sessions; last 7 days $0.00; today $3.00. ccusage 20.1.2, in ", box.Out.ToString());
     }
 
     [Fact]

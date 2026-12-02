@@ -42,6 +42,11 @@ public sealed class Config
         "telemetry = false                   # false: ccusage runs with DO_NOT_TRACK=1\n" +
         "unattended_entrypoints = [\"sdk-cli\"] # how a session was started; anything else counts as yours\n" +
         "\n" +
+        "# The limit week (since your plan's weekly limit last reset) is read by `claude-usage limits`, a one-word\n" +
+        "# headless Haiku call; run it once, and a run repeats it each week. Only if that can't read it:\n" +
+        "# week_resets = \"Thu 18:00\"         # when the weekly limit resets, as /usage shows it (local time, on the hour)\n" +
+        "# limits_file = \"...\"               # a statusline's record of Claude Code's rate_limits, read when under an hour old\n" +
+        "\n" +
         "[schedule]                          # when the task runs (background-tools-lib's shared keys)\n" +
         "daily_at = \"07:30\"\n" +
         "at_logon = true\n" +
@@ -59,7 +64,7 @@ public sealed class Config
     public static readonly string[] KnownKeys =
     [
         "log_file", "state_file", "output_file", "enabled", "months", "claude_dir", "ccusage_exe", "offline", "telemetry",
-        "unattended_entrypoints", "notify", "schedule", "group", "upstream", "review",
+        "unattended_entrypoints", "notify", "week_resets", "limits_file", "schedule", "group", "upstream", "review",
     ];
 
     /// <summary>The task's schedule when the settings don't give one: daily at 07:30 and at logon, no unlock run.</summary>
@@ -80,6 +85,10 @@ public sealed class Config
     public bool Telemetry { get; init; }
     public IReadOnlyList<string> UnattendedEntrypoints { get; init; } = ["sdk-cli"];
     public bool Notify { get; init; } = true;
+    /// <summary>When the plan's weekly limit resets, by hand: the last resort for the limit week.</summary>
+    public WeekResets? WeekResets { get; init; }
+    /// <summary>A statusline's record of Claude Code's rate_limits; null: none read.</summary>
+    public string? LimitsFile { get; init; }
     public ScheduleSettings Schedule { get; init; } = ScheduleDefaults;
     public IReadOnlyList<Group> Groups { get; init; } = [];
     public UpstreamSettings Upstream { get; init; } = UpstreamSettings.Default;
@@ -226,6 +235,19 @@ public sealed class Config
             }
         }
 
+        WeekResets? weekResets = null;
+        if (Text(raw, "week_resets", "week_resets") is { } resets)
+        {
+            try
+            {
+                weekResets = WeekLimit.ParseWeekResets(resets);
+            }
+            catch (FormatException error)
+            {
+                throw Bad(error.Message);
+            }
+        }
+
         var claudeDirSetting = Text(raw, "claude_dir", "claude_dir");
         var claudeDir = claudeDirSetting is not null
             ? PathSetting(claudeDirSetting)
@@ -246,6 +268,8 @@ public sealed class Config
             Telemetry = Flag(raw, "telemetry", "telemetry", false),
             UnattendedEntrypoints = Texts(raw, "unattended_entrypoints", "unattended_entrypoints") ?? ["sdk-cli"],
             Notify = Flag(raw, "notify", "notify", true),
+            WeekResets = weekResets,
+            LimitsFile = Text(raw, "limits_file", "limits_file") is { } limits ? PathSetting(limits) : null,
             Schedule = schedule,
             Groups = groups,
             Upstream = upstream,

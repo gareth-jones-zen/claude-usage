@@ -1,8 +1,8 @@
 # claude-usage
 
-**What Claude Code has used, by month: tokens and what they'd cost at API prices, split by who started each session
-(you, or an unattended job) and by groups of folders you name.** A scheduled task writes one JSON report; `show` prints
-it as a table; a screen such as right-hand-web reads the file.
+**What Claude Code has used, by month, the last 7 days and your plan's limit week: tokens and what they'd cost at API
+prices, split by model, by who started each session (you, or an unattended job) and by groups of folders you name.** A
+scheduled task writes one JSON report; `show` prints it as a table; a screen such as right-hand-web reads the file.
 
 The figures are [ccusage](https://github.com/ccusage/ccusage)'s (MIT), **whose Windows binary ships in this tool's
 release zip, so no Node is needed.** claude-usage adds the two splits ccusage doesn't have, from Claude Code's own
@@ -11,6 +11,7 @@ session logs. Windows only.
 ```
 claude-usage run                work it out and write the report file (the scheduled task runs this)
 claude-usage show               the last report as a table (--folders: what's in "Other"; --json)
+claude-usage limits             read when the plan's weekly limit resets, and how much is used (a one-word Haiku call)
 claude-usage upstream           is there a newer ccusage than the one shipped? (asks npm's registry)
 claude-usage autostart on       run daily and at logon (off, restart, status)
 claude-usage config             create the settings file (if missing) and say where it is
@@ -21,13 +22,24 @@ Exit codes: 0 done; 1 failed; 2 settings or arguments.
 ## What the report says
 
 ```
-Period            Total       Yours  Unattended  Sessions           Tokens
-2026-11-27       $12.40       $9.10       $3.30         9       14,205,310
-2026-11         $412.75     $318.20      $94.55       183      498,112,604
-2026-10         $356.02     $301.47      $54.55       141      402,960,118
+Period                   Total       Yours  Unattended  Sessions           Tokens
+2026-11-27              $12.40       $9.10       $3.30         9       14,205,310
+7 days to 27 Nov       $121.60      $98.20      $23.40        58      141,733,020
+2026-11                $412.75     $318.20      $94.55       183      498,112,604
+2026-10                $356.02     $301.47      $54.55       141      402,960,118
+
+Last 7 days (21 Nov to 27 Nov) by model           Cost   Share       Yours  Unattended
+  claude-opus-4-5                               $76.20   62.7%      $61.10      $15.10
+  claude-sonnet-4-5                             $45.10   37.1%      $36.90       $8.20
+  others (1)                                     $0.30    0.2%       $0.20       $0.10
+Limit week (since Thu 26 Nov 18:00; resets Thu 3 Dec 18:00; 41% used at Fri 27 Nov 15:58): $19.80, by model
+                                                  Cost   Share       Yours  Unattended  Of limit
+  claude-opus-4-5                               $12.90   65.2%      $10.10       $2.80     26.7%
+  ...
+Shares are of cost at API prices, this PC's Claude Code only.
 
 2026-11 by group:
-  Assistant                        $268.30     $191.10      $77.20       121
+  Assistant                                    $268.30     $191.10      $77.20       121
   ...
 ```
 
@@ -42,20 +54,67 @@ Period            Total       Yours  Unattended  Sessions           Tokens
   one the session started in, as its log recorded it then (a folder renamed since keeps its old name).
 - **A session is counted in each month it was used in**, with that month's tokens (ccusage filters by the day of each
   message, so a month's total is ccusage's `monthly` figure).
+- **By model, `share` is of the period's cost at API prices** (not tokens: cache reads are cheap, so a token count
+  overstates the models that read a lot of cache). It's the best local stand-in for how a plan's limit weighs models,
+  and it's labelled as that, not as "limit used". Models under 0.05% are one "others" line in `show`, never in the file.
+- **Only this PC's Claude Code is counted.** A plan's limit is per account, across claude.ai, the desktop app and Claude
+  Code on any machine, so dividing `/usage`'s percentage by these shares assumes nearly all of it happens here.
+
+### The last 7 days and the limit week
+
+- **`week` is the last 7 days**: today and the six days before, local days, always.
+- **`limit_week` runs from the plan's weekly limit's last reset to now**, when the reset is known (below), aligned to
+  the hour: claude-usage passes ccusage a fixed-offset `--timezone` (`Etc/GMT+9` for a 09:00 UTC reset) in which the
+  reset hour is midnight, so ccusage's own day filter starts each day at the reset. No log parsing of its own.
+- **When the percentage used is known** (and was read this limit week), `limit_week` carries `used` and `used_read`,
+  and each model row a `used_share`: its share of cost times the percentage. "57%: about 38% Opus, 19% Sonnet" comes
+  straight from the file.
+
+**Where the reset comes from, in order:**
+
+1. **A statusline's record** (`limits_file`), when it was written in the last hour: a JSON file holding Claude Code's
+   statusline `rate_limits`, as `{"read_at": <epoch s>, "rate_limits": {"seven_day": {"resets_at": <epoch s>,
+   "used_percentage": 57}}}` (without `read_at`, the file's modified time). Optional: only if your statusline already
+   writes one. Free, and the freshest percentage; it's kept as the stored reading too.
+2. **The probe's reading.** `claude-usage limits` runs `claude -p --model haiku --output-format stream-json --verbose
+   --tools ""` with a one-word prompt (a negligible part of a plan's limit) and reads the `rate_limit_event` line's
+   `rate_limit_info.unifiedWindows.seven_day` (`resetsAt` in epoch seconds, `utilization` from 0 to 1). It stores what
+   it finds in the state file. **Run it once at setup;** after that, a `run` repeats it once each week, after the stored
+   reset has passed (at most once a day), so a reset that moves is picked up within a week. Between probes, a reset in
+   the past is rolled forward in 7-day steps. The probe runs with `CLAUDE_HEADLESS=1` and the auto-updater off, from
+   the state file's folder, and is counted as an unattended session like any other.
+3. **`week_resets`** in the settings, for an account the probe can't read: the day and hour `/usage` shows ("Resets
+   Thu 3 Dec, 6pm" is `"Thu 18:00"`), local time, on the hour. If Anthropic's reset is a fixed UTC instant, `/usage`
+   shows it an hour different after the clocks change: set it as `/usage` shows it, and check after a change.
+
+**The stream and the record aren't documented contracts.** A shape that's missing or changed is "unknown": nothing is
+stored, the limit week comes from the next source or is left out, and nothing fails. With no Claude sign-in, no plan
+(an API key) or no `claude` on the PATH, the same (`limits` says which; only "no `claude`" exits 1).
 
 **The file** (`output_file`, by default `%LOCALAPPDATA%\claude-usage\usage.json`), replaced whole on each run:
 
 ```json
 {
-  "written": "2026-11-27T07:30:04", "tool": "0.1.0", "ccusage": "20.1.2", "prices": "fetched by ccusage",
+  "written": "2026-11-27T07:30:04", "tool": "0.2.0", "ccusage": "20.1.2", "prices": "fetched by ccusage",
   "cost_is": "US dollars at API prices: ...",
   "today":  { "period": "2026-11-27", "cost": 12.40, "tokens": 14205310, "sessions": 9, "interactive": 9.10, "unattended": 3.30, "by_kind": [], "by_group": [], "by_entrypoint": [], "by_model": [], "other_folders": [] },
+  "week": { "period": "last 7 days", "from": "2026-11-21", "to": "2026-11-27", "...": "the same fields" },
+  "limit_week": {
+    "period": "limit week", "resets": "Thu 18:00", "resets_from": "probe", "from": "2026-11-26T18:00", "next": "2026-12-03T18:00",
+    "zone": "Etc/GMT-6", "used": 41, "used_read": "2026-11-27T15:58:12", "...": "the same fields",
+    "by_model": [ { "model": "claude-opus-4-5", "cost": 12.90, "tokens": 15022871, "share": 0.652, "interactive": 10.10, "unattended": 2.80, "used_share": 26.7 } ]
+  },
   "months": [ { "period": "2026-11", "...": "the same fields, this month first" } ]
 }
 ```
 
-`by_group` rows carry `interactive` and `unattended` too. `other_folders` holds folder paths, so the file is as
-private as your folder names are: it stays on this PC.
+- `by_group` rows carry `interactive` and `unattended`; `by_model` rows `share` (a fraction, three places; 0 when the
+  period cost nothing), `interactive` and `unattended` too, in every period. Every 0.1.0 key is unchanged.
+- **No reset known, no `limit_week` key** (not a null), so a reader tests for it. `resets_from` is `statusline`,
+  `probe` or `week_resets`; `used` and `used_read` are there only when the percentage was read this limit week.
+- `other_folders` holds folder paths, so the file is as private as your folder names are: it stays on this PC.
+- **The log's line for each run** gives the month, the last 7 days' top two models, today, and how long the run took
+  ("in 3 s"), so a slow run shows before it fails.
 
 ## Settings
 
@@ -74,6 +133,8 @@ settings with other tools, as theirs do.
 | `telemetry` | `false` | `false`: every ccusage run gets `DO_NOT_TRACK=1`, so **ccusage's own usage telemetry is off** |
 | `unattended_entrypoints` | `["sdk-cli"]` | Which entrypoints count as unattended |
 | `notify` | `true` | A Windows notification when a run can't work (below) |
+| `week_resets` | none | When the plan's weekly limit resets, as `/usage` shows it: `"Thu 18:00"` (a day, or the day in full, and a local time on the hour; minutes other than `:00` are an error, as the limit week is aligned to whole hours). The last resort for the limit week (above) |
+| `limits_file` | none | A statusline's record of Claude Code's `rate_limits`, read when under an hour old (above) |
 | `[schedule]` | `daily_at = "07:30"`, `at_logon = true` | background-tools-lib's shared keys |
 | `[[group]]` | none | `name`, and `folders`: patterns (regular expressions, case ignored). In TOML, single quotes keep backslashes: `folders = ['[\\/]source[\\/]repos[\\/]']` |
 | `[upstream]` | `check = false` | For the maintainer (below) |
@@ -81,8 +142,12 @@ settings with other tools, as theirs do.
 
 ## The network
 
-- **ccusage fetches model prices** (unless `offline = true`). If that fails, the run is tried once with its built-in
-  prices, and the report's `prices` says which were used.
+- **ccusage fetches model prices** (unless `offline = true`). If that fails, or doesn't answer in 60 seconds (a
+  network still coming up at logon), the call is tried again with its built-in prices, which then hold for the rest of
+  the run, and the report's `prices` says which were used. Built-in-price calls may take three minutes, so the worst
+  case still fits inside the task's five-minute stop.
+- **The limits probe** (`claude-usage limits`, and a run once a week) is a Claude Code call like any other, through
+  your own sign-in.
 - **ccusage's telemetry is off** unless `telemetry = true`.
 - **`[upstream] check = true`** asks `registry.npmjs.org` for the latest version, once a day. Nothing else, and
   nothing about your usage, leaves the PC.
@@ -91,7 +156,8 @@ settings with other tools, as theirs do.
 
 A run that fails is logged, and **notified on the third failure in a row**, or at once for something that won't clear by
 itself: the settings, a missing binary, or **a ccusage whose JSON isn't the shape this reads** (it stops rather than
-write a report of zeros, and the last good report stays). Once only, until a run succeeds.
+write a report of zeros, and the last good report stays). Once only, until a run succeeds. **The limits probe is never
+the reason a run fails:** a probe that can't run is logged, and the last reset read is used, rolled forward.
 
 ## The ccusage binary, and keeping it current (for the maintainer)
 
@@ -105,8 +171,10 @@ write a report of zeros, and the last good report stays). Once only, until a run
 - **Taking it:** put the item's version, tarball and integrity in `ccusage.pin.toml`; `scripts/get-ccusage.ps1`;
   `dotnet test`; then a real run against the new binary (`ccusage_exe = "<repo>/ccusage/ccusage.exe"` in a scratch
   settings file, `run`, `show`) and compare a month's total with `ccusage monthly`. ccusage has changed its JSON between
-  major versions: if `run` says the shape isn't the one it reads, `Ccusage.ParseSessions` needs the change. Then bump
-  `<Version>`, tag, release.
+  major versions: if `run` says the shape isn't the one it reads, `Ccusage.ParseSessions` needs the change. **Check the
+  timezone shift too:** `ccusage claude session --json --since <today> --until <today> --offline` with and without
+  `--timezone Etc/GMT-6` should give different totals (the days move), and `--timezone Not/AZone` should fail rather
+  than quietly use UTC. Then bump `<Version>`, tag, release.
 
 ## Building
 
