@@ -89,7 +89,10 @@ Shares are of cost at API prices, this PC's Claude Code only.
 
 **The stream and the record aren't documented contracts.** A shape that's missing or changed is "unknown": nothing is
 stored, the limit week comes from the next source or is left out, and nothing fails. With no Claude sign-in, no plan
-(an API key) or no `claude` on the PATH, the same (`limits` says which; only "no `claude`" exits 1).
+(an API key) or no `claude` on the PATH, the same (`limits` says which; only "no `claude`" exits 1). Since 0.2.1
+npm's `claude.cmd` is run through to the `claude.exe` it names (background-tools-lib's `ClaudeRunner.Which`); while
+Claude Code's auto-updater has that exe out, the probe counts it as no `claude` for that run, with no wait, so a run
+still finishes inside the task's limit.
 
 **The file** (`output_file`, by default `%LOCALAPPDATA%\claude-usage\usage.json`), replaced whole on each run:
 
