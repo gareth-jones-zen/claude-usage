@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using WinBackground;
 
 namespace ClaudeUsage;
 
@@ -349,6 +350,6 @@ public static class Report
         // Relaxed escaping: "Etc/GMT+9" and folder names stay as written (the file is read as JSON, never as HTML).
         using (var writer = new Utf8JsonWriter(stream, new JsonWriterOptions { Indented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }))
             report.WriteTo(writer);
-        File.Move(path + ".tmp", path, true);
+        AtomicFile.Replace(path + ".tmp", path, "claude-usage's report");
     }
 }

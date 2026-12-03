@@ -64,7 +64,7 @@ public sealed class Config
     public static readonly string[] KnownKeys =
     [
         "log_file", "state_file", "output_file", "enabled", "months", "claude_dir", "ccusage_exe", "offline", "telemetry",
-        "unattended_entrypoints", "notify", "week_resets", "limits_file", "schedule", "group", "upstream", "review",
+        "unattended_entrypoints", "notify", "week_resets", "limits_file", "schedule", "group", "upstream", "review", Settling.SettingName,
     ];
 
     /// <summary>The task's schedule when the settings don't give one: daily at 07:30 and at logon, no unlock run.</summary>
@@ -143,6 +143,16 @@ public sealed class Config
         foreach (var key in raw.Keys)
             if (!KnownKeys.Contains(key))
                 throw new UsageException($"{full}: unknown setting '{key}' (known: {string.Join(", ", KnownKeys)}).");
+        try
+        {
+            // settle_minutes (top level, usually from the base): how long after a wake or logon a failure is retried
+            // quietly rather than counted (background-tools-lib's Settle); 5 by default, 0 off.
+            Settling.Configure(raw, full);
+        }
+        catch (FormatException error)
+        {
+            throw new UsageException(error.Message);
+        }
 
         var folder = System.IO.Path.GetDirectoryName(full)!;
         var expandWith = env;

@@ -28,6 +28,9 @@ public sealed class CliHost
         "Works out what Claude Code has used, for the assistant's screen (claude-usage run).");
     public string ProgramDir { get; init; } = AppContext.BaseDirectory;
     public bool Lock { get; init; } = true;
+    /// <summary>How a run retries just after a wake or logon (background-tools-lib's Settle): the machine's own wakes,
+    /// within the task's time limit.</summary>
+    public SettleOptions Settle { get; init; } = Cli.RunSettle(Cli.TaskTimeLimit);
 }
 
 /// <summary>claude-usage: what Claude Code has used, by month, split by who started each session (you, or an
@@ -77,6 +80,31 @@ public static class Cli
 
     private sealed class ArgumentsException(string message) : Exception(message);
 
+    /// <summary>How long the scheduled task lets a run take before Task Scheduler stops it.</summary>
+    public static readonly TimeSpan TaskTimeLimit = TimeSpan.FromMinutes(5);
+
+    /// <summary>Settle's options for a run: no try is held once the run has gone on for four minutes less than the task's
+    /// time limit (less the next wait), because one try can itself take up to about four minutes (ccusage's 60-second
+    /// fetch, then its built-in prices); so the last try, and its notification, finish before Task Scheduler stops the run.</summary>
+    public static SettleOptions RunSettle(TimeSpan taskLimit, Func<TimeSpan>? elapsed = null, Settling? settling = null,
+        Func<TimeSpan, CancellationToken, Task>? delay = null)
+    {
+        if (elapsed is null)
+        {
+            var started = Stopwatch.StartNew();
+            elapsed = () => started.Elapsed;
+        }
+        var budget = taskLimit - TimeSpan.FromMinutes(4);
+        var options = new SettleOptions();
+        return new SettleOptions
+        {
+            What = "run",
+            Settling = settling,
+            Delay = delay,
+            Classify = error => elapsed() + options.RetryEvery <= budget ? Transient.Kind(error) : TransientKind.None,
+        };
+    }
+
     public static int Run(IReadOnlyList<string> argv, CliHost? host = null)
     {
         host ??= new CliHost();
@@ -114,10 +142,18 @@ public static class Cli
                     host.Out.WriteLine(CheckUpstream(config, host, Logger.Create(config.LogFile, null, clock: host.Now), raise: config.Upstream.Check));
                     return 0;
             }
-            using var held = host.Lock ? Locks.Exclusive("claude-usage-" + Locks.Key(config.Path), 300) : null;
+            var loaded = config;
+            int Work()
+            {
+                // The lock is taken inside, so it's free while Settle waits between tries.
+                using var held = host.Lock ? Locks.Exclusive("claude-usage-" + Locks.Key(loaded.Path), 300) : null;
+                return options.Command == "limits" ? Limits(loaded, host) : Collect(loaded, host);
+            }
             if (options.Command == "limits")
-                return Limits(config, host);
-            var code = Collect(config, host);
+                return Work();
+            // A run just after a wake or logon that fails on a file lock or the network is tried again quietly (after
+            // 15 s, then every 30 s) until settle_minutes have passed, and only then counted as a failure.
+            var code = Settle.Run(Work, Logger.Create(config.LogFile, null, clock: host.Now), host.Settle);
             ForgetFailure(config);
             return code;
         }
@@ -545,7 +581,7 @@ public static class Cli
     {
         try
         {
-            Logger.Create(config.LogFile, null, clock: host.Now)($"run failed: {error.GetType().Name}: {error.Message}");
+            Logger.Create(config.LogFile, null, clock: host.Now)($"run failed: {FailureText.Line(error)}{Settle.Note(error)}");
             // Notified on the third failure in a row, as the other tools do; at once for something that won't clear by
             // itself (the settings, a missing binary, a ccusage whose output isn't the shape this reads). Once only,
             // until a run succeeds.
@@ -555,7 +591,7 @@ public static class Cli
             if (state["notified"] is null && (failures >= 3 || now))
             {
                 if (config.Notify)
-                    host.Notify("claude-usage couldn't run", [error.Message, $"Log: {config.LogFile}"]);
+                    host.Notify("claude-usage couldn't run", [error.Message + Settle.Note(error), $"Log: {config.LogFile}"]);
                 state["notified"] = host.Now().ToString("yyyy-MM-ddTHH:mm:ss", En);
             }
             SaveState(config.StateFile, state);
@@ -587,9 +623,7 @@ public static class Cli
 
     internal static void SaveState(string path, JsonObject state)
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        File.WriteAllText(path + ".tmp", state.ToJsonString());
-        File.Move(path + ".tmp", path, true);
+        AtomicFile.Write(path, System.Text.Encoding.UTF8.GetBytes(state.ToJsonString()), "claude-usage's state");
     }
 
     private static int Autostart(Config config, string action, CliHost host)
@@ -600,7 +634,7 @@ public static class Cli
             case "on":
                 var background = Path.Combine(host.ProgramDir, BackgroundExe);
                 var exe = File.Exists(background) ? background : Path.Combine(host.ProgramDir, "claude-usage.exe");
-                var schedule = config.Schedule.ToTaskSchedule(TaskKind.Job, TimeSpan.FromMinutes(5));
+                var schedule = config.Schedule.ToTaskSchedule(TaskKind.Job, TaskTimeLimit);
                 var line = task.Enable(exe, ["--config", config.Path, "run"], Path.GetDirectoryName(config.Path), schedule);
                 host.Out.WriteLine($"Autostart is on: '{TaskName}' runs {Describe(config.Schedule)}, and has run now.\n  {line}");
                 return 0;

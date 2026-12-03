@@ -133,6 +133,7 @@ settings with other tools, as theirs do.
 | `telemetry` | `false` | `false`: every ccusage run gets `DO_NOT_TRACK=1`, so **ccusage's own usage telemetry is off** |
 | `unattended_entrypoints` | `["sdk-cli"]` | Which entrypoints count as unattended |
 | `notify` | `true` | A Windows notification when a run can't work (below) |
+| `settle_minutes` | `5` | Top level, usually from the base file: how long after a wake or logon a failure is retried quietly (below); 0 to 60, 0 off |
 | `week_resets` | none | When the plan's weekly limit resets, as `/usage` shows it: `"Thu 18:00"` (a day, or the day in full, and a local time on the hour; minutes other than `:00` are an error, as the limit week is aligned to whole hours). The last resort for the limit week (above) |
 | `limits_file` | none | A statusline's record of Claude Code's `rate_limits`, read when under an hour old (above) |
 | `[schedule]` | `daily_at = "07:30"`, `at_logon = true` | background-tools-lib's shared keys |
@@ -158,6 +159,14 @@ A run that fails is logged, and **notified on the third failure in a row**, or a
 itself: the settings, a missing binary, or **a ccusage whose JSON isn't the shape this reads** (it stops rather than
 write a report of zeros, and the last good report stays). Once only, until a run succeeds. **The limits probe is never
 the reason a run fails:** a probe that can't run is logged, and the last reset read is used, rolled forward.
+
+**Just after a wake or logon (0.2.0), a file another program has open, or the network, is tried again quietly**
+(background-tools-lib's Settle): after 15 seconds, then every 30, until it works or `settle_minutes` (default 5) have
+passed, and never later than a minute into the run, because one try can itself take about four minutes and the task
+stops a run at five. Each held try is one log line (`settle: held, not notified: ...`); only a failure still there
+afterwards counts, and its log line and notification add when it started ("also failing since 08:44, just after
+waking"). At any other time a failure counts at once, as before. The state file and the report are replaced with a
+retry if another program has them open for a moment, and a replace that still fails names the file.
 
 ## The ccusage binary, and keeping it current (for the maintainer)
 

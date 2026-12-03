@@ -61,8 +61,12 @@ public sealed class Sandbox : IDisposable
 
     public static readonly TimeZoneInfo London = TimeZoneInfo.FindSystemTimeZoneById("GMT Standard Time");
 
+    /// <summary>How a run retries just after a wake; off unless a test is about it.</summary>
+    public WinBackground.SettleOptions Settle { get; set; } = SettleTests.Off;
+
     public CliHost Host() => new()
     {
+        Settle = Settle,
         Out = Out,
         Err = Err,
         Env = name => name == "LOCALAPPDATA" ? Root : name == "APPDATA" ? Root : name == "USERPROFILE" ? Root : null,
@@ -239,7 +243,7 @@ public class ClaudeUsageTests
         var failing = new CliHost
         {
             Out = host.Out, Err = host.Err, Env = host.Env, Now = host.Now, Start = host.Start, Notify = host.Notify, ProgramDir = host.ProgramDir, Lock = false,
-            HttpGet = _ => throw new HttpRequestException("no network"),
+            HttpGet = _ => throw new HttpRequestException("no network"), Settle = SettleTests.Off,
         };
         Assert.Equal(0, Cli.Run(["--config", box.ConfigPath, "run"], failing));
         Assert.True(File.Exists(box.Output));
