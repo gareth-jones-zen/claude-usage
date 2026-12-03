@@ -17,7 +17,9 @@ claude-usage autostart on       run daily and at logon (off, restart, status)
 claude-usage config             create the settings file (if missing) and say where it is
 ```
 
-Exit codes: 0 done; 1 failed; 2 settings or arguments.
+Exit codes: 0 done; 1 failed; 2 settings or arguments. A change to the task that Task Scheduler refuses (busy, or the
+task belongs to another copy) is one line, not a stack trace: why, then "Run `autostart on` again in a minute." where
+trying again may help, and exit 1 (0.2.2).
 
 ## What the report says
 

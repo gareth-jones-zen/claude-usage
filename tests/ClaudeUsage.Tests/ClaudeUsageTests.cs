@@ -86,7 +86,11 @@ public sealed class Sandbox : IDisposable
         Notify = (title, lines) => Notified.Add(title + ": " + string.Join(" | ", lines)),
         ProgramDir = Root,
         Lock = false,
+        Task = () => Task,
     };
+
+    /// <summary>The scheduled task, faked: never registered for real in a test.</summary>
+    public FakeTask Task { get; } = new();
 
     public int Run(params string[] args) => Cli.Run(["--config", ConfigPath, .. args], Host());
 
@@ -127,8 +131,52 @@ public sealed class Sandbox : IDisposable
     }
 }
 
+/// <summary>A scheduled task that's never registered: it records what autostart asked for, or refuses as Task Scheduler
+/// can.</summary>
+public sealed class FakeTask : ITask
+{
+    public string Name => Cli.TaskName;
+    public List<(string Exe, IReadOnlyList<string> Args, TaskSchedule Schedule)> Enabled { get; } = [];
+    public TaskChangeException? Refuse { get; set; }
+
+    public string Enable(string exe, IReadOnlyList<string> args, string? workingDir) => Enable(exe, args, workingDir, TaskSchedule.Watcher);
+
+    public string Enable(string exe, IReadOnlyList<string> args, string? workingDir, TaskSchedule schedule)
+    {
+        if (Refuse is not null)
+            throw Refuse;
+        Enabled.Add((exe, args, schedule));
+        return exe + " " + string.Join(' ', args);
+    }
+
+    public bool Disable() => Refuse is not null ? throw Refuse : Enabled.Count > 0;
+    public bool Stop() => Refuse is not null ? throw Refuse : Enabled.Count > 0;
+    public bool Start() => Refuse is not null ? throw Refuse : Enabled.Count > 0;
+    public IReadOnlyDictionary<string, string>? Status() => Enabled.Count > 0 ? new Dictionary<string, string> { ["state"] = "Ready" } : null;
+}
+
 public class ClaudeUsageTests
 {
+    [Fact]
+    public void Autostart_on_registers_the_run_and_a_refusal_is_one_line_and_exit_1()
+    {
+        using var box = new Sandbox();
+        Assert.Equal(0, box.Run("autostart", "on"));
+        var (_, args, _) = Assert.Single(box.Task.Enabled);
+        Assert.Equal(["--config", box.ConfigPath, "run"], args);
+
+        using var refused = new Sandbox();
+        refused.Task.Refuse = new TaskChangeException("Task Scheduler refused the change: access is denied", retry: true);
+        Assert.Equal(1, refused.Run("autostart", "on"));
+        Assert.Equal("", refused.Out.ToString());
+        Assert.Equal("Task Scheduler refused the change: access is denied. Run `autostart on` again in a minute." + Environment.NewLine,
+            refused.Err.ToString());
+        refused.Err.GetStringBuilder().Clear();
+        Assert.Equal(1, refused.Run("autostart", "restart"));
+        Assert.Equal("Task Scheduler refused the change: access is denied. Run `autostart restart` again in a minute." + Environment.NewLine,
+            refused.Err.ToString());
+    }
+
     private const string Groups =
         "\n[[group]]\nname = \"Assistant\"\nfolders = ['assistant$']\n\n[[group]]\nname = \"Test runs\"\nfolders = ['[\\\\/]Temp[\\\\/]']\n";
 

@@ -626,7 +626,21 @@ public static class Cli
         AtomicFile.Write(path, System.Text.Encoding.UTF8.GetBytes(state.ToJsonString()), "claude-usage's state");
     }
 
+    /// <summary>autostart on|off|restart|status. A change Task Scheduler refuses (busy, another copy's task) is one line
+    /// and exit 1, not a stack trace.</summary>
     private static int Autostart(Config config, string action, CliHost host)
+    {
+        try
+        {
+            return ChangeAutostart(config, action, host);
+        }
+        catch (TaskChangeException error)
+        {
+            return TaskChangeException.Report(error, host.Err, $"autostart {action}");
+        }
+    }
+
+    private static int ChangeAutostart(Config config, string action, CliHost host)
     {
         var task = host.Task();
         switch (action)
@@ -646,7 +660,7 @@ public static class Cli
                 {
                     host.Out.WriteLine(task.Restart() ? $"Started '{TaskName}' now." : "Autostart is off, so there's nothing to restart.");
                 }
-                catch (InvalidOperationException error)
+                catch (InvalidOperationException error) when (error is not TaskChangeException)
                 {
                     host.Err.WriteLine(error.Message);
                     return 1;
