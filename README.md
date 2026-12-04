@@ -170,7 +170,12 @@ the reason a run fails:** a probe that can't run is logged, and the last reset r
 passed, and never later than a minute into the run, because one try can itself take about four minutes and the task
 stops a run at five. Each held try is one log line (`settle: held, not notified: ...`); only a failure still there
 afterwards counts, and its log line and notification add when it started ("also failing since 08:44, just after
-waking"). At any other time a failure counts at once, as before. The state file and the report are replaced with a
+waking"). At any other time a failure counts at once, as before. **A run that sleeps partway through its retries isn't
+failed for it (0.2.3):** that minute is time awake, as Task Scheduler's limit is (background-tools-lib's
+`SettleOptions.ForRun` and `AwakeClock`), and a failure after a wake during the retries is settled from that wake
+(`settle: the machine slept during the retries and woke at 19:30:41; settling run again from then`); before, a run
+that slept in a 15-second wait was taken for one about to be stopped, and a passing failure on waking counted. The
+state file and the report are replaced with a
 retry if another program has them open for a moment, and a replace that still fails names the file.
 
 ## The ccusage binary, and keeping it current (for the maintainer)

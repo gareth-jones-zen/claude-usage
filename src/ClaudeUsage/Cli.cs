@@ -85,25 +85,15 @@ public static class Cli
 
     /// <summary>Settle's options for a run: no try is held once the run has gone on for four minutes less than the task's
     /// time limit (less the next wait), because one try can itself take up to about four minutes (ccusage's 60-second
-    /// fetch, then its built-in prices); so the last try, and its notification, finish before Task Scheduler stops the run.</summary>
+    /// fetch, then its built-in prices); so the last try, and its notification, finish before Task Scheduler stops the run.
+    /// The library's guard (SettleOptions.ForRun) keeps two minutes, so it's given the limit less the other two. The
+    /// run's time is its time awake, as Task Scheduler's limit is (0.2.3, background-tools-lib's AwakeClock): on 3 Dec
+    /// 2026 two calendar tools' runs slept 85 minutes in the middle of their retries, a Stopwatch counted them, and a
+    /// passing "no such host" on waking was notified.</summary>
+    /// <param name="elapsed">The run's time awake so far; an AwakeClock started now when null (tests give their own).</param>
     public static SettleOptions RunSettle(TimeSpan taskLimit, Func<TimeSpan>? elapsed = null, Settling? settling = null,
-        Func<TimeSpan, CancellationToken, Task>? delay = null)
-    {
-        if (elapsed is null)
-        {
-            var started = Stopwatch.StartNew();
-            elapsed = () => started.Elapsed;
-        }
-        var budget = taskLimit - TimeSpan.FromMinutes(4);
-        var options = new SettleOptions();
-        return new SettleOptions
-        {
-            What = "run",
-            Settling = settling,
-            Delay = delay,
-            Classify = error => elapsed() + options.RetryEvery <= budget ? Transient.Kind(error) : TransientKind.None,
-        };
-    }
+        Func<TimeSpan, CancellationToken, Task>? delay = null) =>
+        SettleOptions.ForRun(taskLimit - (TimeSpan.FromMinutes(4) - SettleOptions.LastTryReserve), "run", elapsed, settling, delay);
 
     public static int Run(IReadOnlyList<string> argv, CliHost? host = null)
     {

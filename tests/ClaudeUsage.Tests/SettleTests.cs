@@ -104,6 +104,46 @@ public sealed class SettleTests
     }
 
     [Fact]
+    public void A_run_that_slept_85_minutes_mid_retry_is_settled_from_the_new_wake_not_failed()
+    {
+        // 3 Dec 2026, 18:05: two calendar tools' runs started in a battery-budget blip, failed, slept 85 minutes in
+        // the 15-second wait, and on waking failed again: counted, because the guard's Stopwatch counted the sleep.
+        // 0.2.3: the guard counts time awake (as Task Scheduler's limit does), here on an AwakeClock over a clock that
+        // sleeps in the first wait, and Settle settles again from the new wake.
+        using var box = new Sandbox();
+        var woke = utc.AddSeconds(-4);
+        var monotonic = TimeSpan.Zero;
+        using var clock = new AwakeClock(() => monotonic, tick: TimeSpan.Zero);
+        box.Settle = Cli.RunSettle(Cli.TaskTimeLimit, () => clock.Elapsed, new Settling(new FakeWakes(() => woke), () => utc, TimeSpan.Zero),
+            (wait, _) =>
+            {
+                waits.Add(wait);
+                if (waits.Count == 1)
+                {
+                    utc += TimeSpan.FromMinutes(85);
+                    monotonic += TimeSpan.FromMinutes(85);
+                    woke = utc;
+                }
+                for (var second = TimeSpan.Zero; second < wait; second += TimeSpan.FromSeconds(1))
+                {
+                    monotonic += TimeSpan.FromSeconds(1);
+                    var tick = clock.Elapsed;   // the clock's own tick
+                }
+                utc += wait;
+                return Task.CompletedTask;
+            });
+        var tries = 0;
+        box.Answer = _ => ++tries <= 2 ? throw InUse() : new ProcessResult(0, Sandbox.Sessions(), "");
+        Assert.Equal(0, box.Run("run"));
+        Assert.Equal([TimeSpan.FromSeconds(15), TimeSpan.FromSeconds(30)], waits);
+        Assert.Contains("settle: the machine slept during the retries and woke at", Log(box));
+        Assert.Contains("settle: run worked on try 3", Log(box));
+        Assert.DoesNotContain("run failed:", Log(box));
+        Assert.Empty(box.Notified);
+        Assert.True(File.Exists(box.Output));
+    }
+
+    [Fact]
     public void Settle_minutes_0_turns_it_off_and_out_of_range_is_a_settings_error()
     {
         using var box = new Sandbox("settle_minutes = 0\n");
