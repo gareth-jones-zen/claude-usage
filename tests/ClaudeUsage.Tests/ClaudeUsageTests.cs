@@ -26,7 +26,7 @@ public sealed class FakeClaude : IProcessStarter
 /// <summary>A temporary folder with a settings file, a fake Claude Code folder and a fake ccusage.</summary>
 public sealed class Sandbox : IDisposable
 {
-    public string Root { get; } = Path.Combine(Path.GetTempPath(), "claude-usage-tests-" + Guid.NewGuid().ToString("N"));
+    public string Root { get; } = TestTemp.NewFolder("sandbox");
     public string ConfigPath => Path.Combine(Root, "config.toml");
     public string ClaudeDir => Path.Combine(Root, "claude");
     public string Output => Path.Combine(Root, "usage.json");
@@ -118,17 +118,7 @@ public sealed class Sandbox : IDisposable
 
     public JsonObject Report() => (JsonObject)JsonNode.Parse(File.ReadAllText(Output))!;
 
-    public void Dispose()
-    {
-        try
-        {
-            Directory.Delete(Root, true);
-        }
-        catch (IOException)
-        {
-            // a temporary folder: left for Windows to clear
-        }
-    }
+    public void Dispose() => TestTemp.Delete(Root);
 }
 
 /// <summary>A scheduled task that's never registered: it records what autostart asked for, or refuses as Task Scheduler
