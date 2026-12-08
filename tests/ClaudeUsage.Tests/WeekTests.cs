@@ -165,8 +165,8 @@ public class WeekTests
                 : new ProcessResult(0, Sandbox.Sessions(), "");
         Assert.Equal(0, box.Run("run"));
 
-        Assert.Contains("claude session --json --since 20261121 --until 20261127", box.Calls);
-        Assert.Contains("claude session --json --since 20261127 --until 20261127 --timezone Etc/GMT-6", box.Calls);
+        Assert.Contains("claude session --json --since 20261121 --until 20261127 --offline", box.Calls);
+        Assert.Contains("claude session --json --since 20261127 --until 20261127 --timezone Etc/GMT-6 --offline", box.Calls);
         var report = box.Report();
         Assert.All(OldKeys, k => Assert.True(report.ContainsKey(k), k));
         var week = (JsonObject)report["week"]!;
@@ -234,7 +234,7 @@ public class WeekTests
             ? new ProcessResult(0, Sandbox.Sessions(("s1", "p", 3, 30, "claude-opus-5-5"), ("s2", "p", 1, 10, "claude-fable-5-2")), "")
             : new ProcessResult(0, Sandbox.Sessions(), "");
         Assert.Equal(0, box.Run("run"));
-        Assert.Contains("claude session --json --since 20261127 --until 20261202 --timezone Etc/GMT+9", box.Calls);
+        Assert.Contains("claude session --json --since 20261127 --until 20261202 --timezone Etc/GMT+9 --offline", box.Calls);
         var limit = (JsonObject)box.Report()["limit_week"]!;
         Assert.Equal("probe", (string?)limit["resets_from"]);
         Assert.Equal("Fri 09:00", (string?)limit["resets"]);
@@ -336,7 +336,7 @@ public class WeekTests
     [Fact]
     public void A_timeout_with_fetched_prices_is_tried_again_with_the_built_in_ones()
     {
-        using var box = new Sandbox();
+        using var box = new Sandbox("offline = false\n");
         box.Answer = line => line.Contains("--offline") ? new ProcessResult(0, Sandbox.Sessions(), "") : throw new TimeoutException("hung");
         Assert.Equal(0, box.Run("run"));
         Assert.Equal("ccusage's built-in", (string?)box.Report()["prices"]);
@@ -347,7 +347,7 @@ public class WeekTests
         var sessions = box.Calls.Select((c, i) => (c, i)).Where(p => p.c.StartsWith("claude session")).ToList();
         Assert.Equal(TimeSpan.FromSeconds(60), box.Timeouts[sessions[0].i]);
         Assert.All(sessions.Skip(1), p => Assert.Equal(TimeSpan.FromMinutes(3), box.Timeouts[p.i]));
-        Assert.Matches(@"ccusage 20\.1\.2, in \d+ s\. Written to", File.ReadAllText(Path.Combine(box.Root, "log.txt")));
+        Assert.Matches(@"ccusage 20\.1\.2, 5 calls in \d+ s\. Written to", File.ReadAllText(Path.Combine(box.Root, "log.txt")));
     }
 
     [Fact]

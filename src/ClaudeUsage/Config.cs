@@ -38,7 +38,7 @@ public sealed class Config
         "months = 6                          # how many months the report covers, this one included\n" +
         "# output_file = \"%LOCALAPPDATA%/claude-usage/usage.json\"\n" +
         "# claude_dir = \"~/.claude\"          # default: CLAUDE_CONFIG_DIR, else ~/.claude\n" +
-        "offline = false                     # true: ccusage's built-in prices, never fetched\n" +
+        "offline = true                      # ccusage's built-in prices (as of the ccusage shipped); false: fetched each run\n" +
         "telemetry = false                   # false: ccusage runs with DO_NOT_TRACK=1\n" +
         "unattended_entrypoints = [\"sdk-cli\"] # how a session was started; anything else counts as yours\n" +
         "\n" +
@@ -81,7 +81,9 @@ public sealed class Config
     public bool ClaudeDirGiven { get; init; }
     /// <summary>The ccusage binary; null is the one beside this exe.</summary>
     public string? CcusageExe { get; init; }
-    public bool Offline { get; init; }
+    /// <summary>ccusage's built-in prices, never fetched: the default since 0.3.0 (a model they don't know shows as
+    /// $0, and a run says so).</summary>
+    public bool Offline { get; init; } = true;
     public bool Telemetry { get; init; }
     public IReadOnlyList<string> UnattendedEntrypoints { get; init; } = ["sdk-cli"];
     public bool Notify { get; init; } = true;
@@ -274,7 +276,7 @@ public sealed class Config
             ClaudeDir = claudeDir,
             ClaudeDirGiven = claudeDirSetting is not null,
             CcusageExe = Text(raw, "ccusage_exe", "ccusage_exe") is { } exe ? PathSetting(exe) : null,
-            Offline = Flag(raw, "offline", "offline", false),
+            Offline = Flag(raw, "offline", "offline", true),
             Telemetry = Flag(raw, "telemetry", "telemetry", false),
             UnattendedEntrypoints = Texts(raw, "unattended_entrypoints", "unattended_entrypoints") ?? ["sdk-cli"],
             Notify = Flag(raw, "notify", "notify", true),

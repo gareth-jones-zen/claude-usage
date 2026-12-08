@@ -9,7 +9,8 @@ release zip, so no Node is needed.** claude-usage adds the two splits ccusage do
 session logs. Windows only.
 
 ```
-claude-usage run                work it out and write the report file (the scheduled task runs this)
+claude-usage run                work it out and write the report file (the scheduled task runs this;
+                                --refresh-months: read the kept months again too)
 claude-usage show               the last report as a table (--folders: what's in "Other"; --json)
 claude-usage limits             read when the plan's weekly limit resets, and how much is used (a one-word Haiku call)
 claude-usage upstream           is there a newer ccusage than the one shipped? (asks npm's registry)
@@ -100,7 +101,7 @@ still finishes inside the task's limit.
 
 ```json
 {
-  "written": "2026-11-27T07:30:04", "tool": "0.2.0", "ccusage": "20.1.2", "prices": "fetched by ccusage",
+  "written": "2026-11-27T07:30:04", "tool": "0.3.0", "ccusage": "20.1.2", "prices": "ccusage's built-in",
   "cost_is": "US dollars at API prices: ...",
   "today":  { "period": "2026-11-27", "cost": 12.40, "tokens": 14205310, "sessions": 9, "interactive": 9.10, "unattended": 3.30, "by_kind": [], "by_group": [], "by_entrypoint": [], "by_model": [], "other_folders": [] },
   "week": { "period": "last 7 days", "from": "2026-11-21", "to": "2026-11-27", "...": "the same fields" },
@@ -109,7 +110,9 @@ still finishes inside the task's limit.
     "zone": "Etc/GMT-6", "used": 41, "used_read": "2026-11-27T15:58:12", "...": "the same fields",
     "by_model": [ { "model": "claude-opus-4-5", "cost": 12.90, "tokens": 15022871, "share": 0.652, "interactive": 10.10, "unattended": 2.80, "used_share": 26.7 } ]
   },
-  "months": [ { "period": "2026-11", "...": "the same fields, this month first" } ]
+  "unpriced": [ "claude-x-9" ],
+  "months": [ { "period": "2026-11", "...": "the same fields, this month first" },
+              { "period": "2026-10", "kept": "2026-11-02T12:30:04", "...": "a kept month (below)" } ]
 }
 ```
 
@@ -118,8 +121,78 @@ still finishes inside the task's limit.
 - **No reset known, no `limit_week` key** (not a null), so a reader tests for it. `resets_from` is `statusline`,
   `probe` or `week_resets`; `used` and `used_read` are there only when the percentage was read this limit week.
 - `other_folders` holds folder paths, so the file is as private as your folder names are: it stays on this PC.
-- **The log's line for each run** gives the month, the last 7 days' top two models, today, and how long the run took
-  ("in 3 s"), so a slow run shows before it fails.
+- **A kept month carries `kept`**, when it was kept (below); a month still asked of ccusage doesn't.
+- **`unpriced` (0.3.0)** lists the models with tokens but no cost in any period: a model the prices don't know costs $0
+  (below). No such model, no `unpriced` key.
+- **The log's line for each run** gives the month, the last 7 days' top two models, today, how many ccusage calls the
+  run made and how long it took ("4 calls (5 kept months not asked) in 3 s"), so a slow run shows before it fails.
+
+## How a run spends its time (0.3.0)
+
+**Every ccusage call reads every log**, whatever its dates: a call for July costs about what one for all six months
+does (on one PC, 1.9 GB of logs, about a second a call when idle, and up to 50-75 times that when the laptop is busy).
+So the run's time is the number of calls times how busy the machine is, and 0.3.0 makes fewer calls and bounds the
+total:
+
+- **Kept months:** a run asks ccusage for this month, today, the last 7 days and the limit week: **4 calls**, where
+  0.2 made 9 with `months = 6` (each month, then the three short periods). On one PC's real logs: 4 s to 1.5 s idle,
+  7 s to 3 s beside a build.
+- **Built-in prices by default** (`offline = true`): no price fetch, and no 60-second wait for one.
+- **A deadline:** the task stops a run at 5 minutes; every call ends inside that (below).
+
+### Kept months
+
+- **Each closed month's sessions are kept** in `claude-usage-months.json`, in the state file's folder (beside
+  `state_file`): per session its cost, tokens, models, how it was started (`entrypoint`) and its folder; per month when
+  it was kept, the ccusage that read it and whether the prices were built-in or fetched. Written whole through a
+  temporary file, like the state.
+- **A month is kept from the 2nd of the next month** (a session running past midnight on the last day can't still be
+  writing to it). Until then it's asked each run, as before. On the 1st, last month is still asked; on the 2nd it's
+  asked once more and kept.
+- **A kept month isn't asked again**, even after a ccusage upgrade: Claude Code deletes old session logs (after 30 days
+  by default), so a month read again later would be smaller than it was. **A kept month is frozen at its close**, at
+  the prices it was read with.
+- **The sessions are kept, not the totals, so `[[group]]`s and `unattended_entrypoints` still apply:** change a group
+  and the next run regroups the kept months' sessions by their kept folders, with no ccusage call and no need for
+  their logs.
+- **`run --refresh-months`** asks ccusage for every month again (after a price correction in a newer ccusage, say).
+  A session ccusage still has logs for takes its new figures; **a kept session whose logs have gone is kept as it
+  was**, so reading a month again never shrinks it; and a kept start (entrypoint, folder) stands where the log no
+  longer says.
+- **Only months inside `months` are kept;** a month that falls outside it is dropped from the file (logged).
+- **No file** (the first run after upgrading to 0.3.0, or the file deleted): every month is asked, from the logs Claude
+  Code still has, and each closed month is kept from that run (one log line says so, and one per month kept). Months
+  whose logs have already gone are kept as they now are: the file can't bring them back.
+- **A file that can't be read** (not JSON, or not this shape) is moved aside to `claude-usage-months.json.unreadable`
+  (never written over) and every month asked, as with no file, with one log line saying why. A file another program
+  has open is a file lock, retried like any other (below).
+- **The file is never the reason a run fails:** if it can't be written, that's logged, the report still stands, and
+  those months are asked again next run.
+
+### The deadline
+
+**Each ccusage call's timeout is the smaller of its own (3 minutes) and what's left of the task's 5 minutes, less 30
+seconds** (for the report, the log and a notification), measured in time awake from the start of the run, as Task
+Scheduler's limit is. A call cut short by it, or a run with under 30 seconds left before its next call, **stops
+cleanly**: the run fails with `run failed: RunOutOfTimeException: ran out of time: 2 of 4 periods done after 4 min 30 s
+awake (the task stops a run at 5 min); the last good report stays`, exit 1. **Nothing is written** (not the report, not
+the kept months), it's **counted like any failure** (the third in a row is notified), and the next run tries again.
+Before 0.3.0, the timeouts were per call (60 s, then 3 minutes for each of 9 calls), so a slow run was stopped by Task
+Scheduler with nothing in the log to say why.
+
+### Prices, and a model priced at $0
+
+- **`offline = true` is the default since 0.3.0:** ccusage's built-in prices, as of the ccusage this release ships.
+  On one PC's November and December they gave the same figures, to the cent, as fetched ones.
+- **A model newer than the shipped ccusage costs $0** with built-in prices (and with fetched ones, until LiteLLM's list
+  has it). **A run logs it** (`priced at $0: claude-x-9 (1,234 tokens): unknown to ccusage 20.1.2's prices;
+  \`claude-usage upstream\` says whether a newer one is out`) and lists it in the report's `unpriced`. When the model is
+  only in kept months, the line says so instead: they keep the prices they were read with until `run
+  --refresh-months` after a ccusage that knows it ships.
+- **`offline = false`** fetches prices from LiteLLM's list on GitHub each run (ccusage caches it for 5 minutes). Then
+  the first call of a run has a 60-second timer: a failure, or no answer in time, is tried again with built-in
+  prices, which hold for the rest of the run (`prices` in the report says which were used). Later calls don't have
+  it: by then ccusage has fetched the prices, or given up by itself (about 10 seconds with no network).
 
 ## Settings
 
@@ -131,10 +204,10 @@ settings with other tools, as theirs do.
 |---|---|---|
 | `enabled` | `true` | `false`: a run does nothing |
 | `months` | `6` | Months in the report, this one included (1 to 36) |
-| `output_file`, `log_file`, `state_file` | under `%LOCALAPPDATA%\claude-usage\` | |
+| `output_file`, `log_file`, `state_file` | under `%LOCALAPPDATA%\claude-usage\` | The kept months go beside `state_file` |
 | `claude_dir` | `%CLAUDE_CONFIG_DIR%`, else `~/.claude` | Claude Code's folder; given here, ccusage is pointed at it too |
 | `ccusage_exe` | `ccusage.exe` beside this exe | Another ccusage binary |
-| `offline` | `false` | `true`: ccusage's built-in prices, never fetched |
+| `offline` | `true` (since 0.3.0) | ccusage's built-in prices, never fetched; `false`: fetched each run (above) |
 | `telemetry` | `false` | `false`: every ccusage run gets `DO_NOT_TRACK=1`, so **ccusage's own usage telemetry is off** |
 | `unattended_entrypoints` | `["sdk-cli"]` | Which entrypoints count as unattended |
 | `notify` | `true` | A Windows notification when a run can't work (below) |
@@ -148,10 +221,9 @@ settings with other tools, as theirs do.
 
 ## The network
 
-- **ccusage fetches model prices** (unless `offline = true`). If that fails, or doesn't answer in 60 seconds (a
-  network still coming up at logon), the call is tried again with its built-in prices, which then hold for the rest of
-  the run, and the report's `prices` says which were used. Built-in-price calls may take three minutes, so the worst
-  case still fits inside the task's five-minute stop.
+- **Nothing is fetched for prices by default** (`offline = true`). With `offline = false`, ccusage fetches them from
+  `raw.githubusercontent.com` (above); however long that takes, the run's deadline keeps it inside the task's five
+  minutes.
 - **The limits probe** (`claude-usage limits`, and a run once a week) is a Claude Code call like any other, through
   your own sign-in.
 - **ccusage's telemetry is off** unless `telemetry = true`.
@@ -162,13 +234,14 @@ settings with other tools, as theirs do.
 
 A run that fails is logged, and **notified on the third failure in a row**, or at once for something that won't clear by
 itself: the settings, a missing binary, or **a ccusage whose JSON isn't the shape this reads** (it stops rather than
-write a report of zeros, and the last good report stays). Once only, until a run succeeds. **The limits probe is never
+write a report of zeros, and the last good report stays). **A run that runs out of time** (the deadline, above) is a
+failure like the first kind: counted, notified on the third. Once only, until a run succeeds. **The limits probe is never
 the reason a run fails:** a probe that can't run is logged, and the last reset read is used, rolled forward.
 
 **Just after a wake or logon (0.2.0), a file another program has open, or the network, is tried again quietly**
 (background-tools-lib's Settle): after 15 seconds, then every 30, until it works or `settle_minutes` (default 5) have
-passed, and never later than a minute into the run, because one try can itself take about four minutes and the task
-stops a run at five. Each held try is one log line (`settle: held, not notified: ...`); only a failure still there
+passed, and never later than a minute into the run, so a try after a held failure has most of the run's time (and
+since 0.3.0 the run's deadline ends any try inside the task's five minutes). Each held try is one log line (`settle: held, not notified: ...`); only a failure still there
 afterwards counts, and its log line and notification add when it started ("also failing since 08:44, just after
 waking"). At any other time a failure counts at once, as before. **A run that sleeps partway through its retries isn't
 failed for it (0.2.3):** that minute is time awake, as Task Scheduler's limit is (background-tools-lib's

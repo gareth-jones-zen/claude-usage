@@ -28,9 +28,19 @@ public sealed class CliHost
         "Works out what Claude Code has used, for the assistant's screen (claude-usage run).");
     public string ProgramDir { get; init; } = AppContext.BaseDirectory;
     public bool Lock { get; init; } = true;
+    /// <summary>The run's time awake so far (an AwakeClock started with the host), as Task Scheduler's limit counts
+    /// it: the retries' guard and the run's deadline both measure against it.</summary>
+    public Func<TimeSpan> Elapsed { get; init; }
     /// <summary>How a run retries just after a wake or logon (background-tools-lib's Settle): the machine's own wakes,
     /// within the task's time limit.</summary>
-    public SettleOptions Settle { get; init; } = Cli.RunSettle(Cli.TaskTimeLimit);
+    public SettleOptions Settle { get; init; }
+
+    public CliHost()
+    {
+        var clock = AwakeClock.StartNew();
+        Elapsed = () => clock.Elapsed;
+        Settle = Cli.RunSettle(Cli.TaskTimeLimit, Elapsed);
+    }
 }
 
 /// <summary>claude-usage: what Claude Code has used, by month, split by who started each session (you, or an
@@ -51,7 +61,8 @@ public static class Cli
         "they'd cost at API prices, split by model, by who started each session (you, or an unattended job) and by groups\n" +
         "of folders you name. The figures are ccusage's (https://github.com/ccusage/ccusage), whose binary ships beside\n" +
         "this one: no Node needed.\n\n" +
-        "    claude-usage run                work it out and write the report file (the scheduled task runs this)\n" +
+        "    claude-usage run                work it out and write the report file (the scheduled task runs this;\n" +
+        "                                    --refresh-months: read the kept months again too)\n" +
         "    claude-usage show               the last report as a table (--folders: what's in \"Other\"; --json)\n" +
         "    claude-usage limits             read when the plan's weekly limit resets, and how much is used (a one-word\n" +
         "                                    headless Haiku call); a run repeats it each week\n" +
@@ -76,6 +87,7 @@ public static class Cli
         public List<string> Args = [];
         public bool Folders;
         public bool Json;
+        public bool RefreshMonths;
     }
 
     private sealed class ArgumentsException(string message) : Exception(message);
@@ -84,8 +96,9 @@ public static class Cli
     public static readonly TimeSpan TaskTimeLimit = TimeSpan.FromMinutes(5);
 
     /// <summary>Settle's options for a run: no try is held once the run has gone on for four minutes less than the task's
-    /// time limit (less the next wait), because one try can itself take up to about four minutes (ccusage's 60-second
-    /// fetch, then its built-in prices); so the last try, and its notification, finish before Task Scheduler stops the run.
+    /// time limit (less the next wait), so a try after a held failure has most of the run's time. Since 0.3.0 a try also
+    /// ends inside the limit whatever happens (the run's deadline, <see cref="RunDeadline"/>), so the last try, and its
+    /// notification, finish before Task Scheduler stops the run.
     /// The library's guard (SettleOptions.ForRun) keeps two minutes, so it's given the limit less the other two. The
     /// run's time is its time awake, as Task Scheduler's limit is (0.2.3, background-tools-lib's AwakeClock): on 3 Dec
     /// 2026 two calendar tools' runs slept 85 minutes in the middle of their retries, a Stopwatch counted them, and a
@@ -137,7 +150,7 @@ public static class Cli
             {
                 // The lock is taken inside, so it's free while Settle waits between tries.
                 using var held = host.Lock ? Locks.Exclusive("claude-usage-" + Locks.Key(loaded.Path), 300) : null;
-                return options.Command == "limits" ? Limits(loaded, host) : Collect(loaded, host);
+                return options.Command == "limits" ? Limits(loaded, host) : Collect(loaded, host, options.RefreshMonths);
             }
             if (options.Command == "limits")
                 return Work();
@@ -172,47 +185,104 @@ public static class Cli
         return exe;
     }
 
-    private static string CcusageVersion(string exe, Config config, CliHost host)
+    private static string CcusageVersion(string exe, Config config, CliHost host, RunDeadline? deadline = null)
     {
-        var said = host.Start(exe, ["--version"], Ccusage.Environment(config), Ccusage.OfflineTimeout);
+        var said = Call(host, deadline, exe, ["--version"], Ccusage.Environment(config), Ccusage.OfflineTimeout);
         if (said.Code != 0)
             throw new InvalidDataException($"ccusage --version failed ({said.Code}): {said.Err.Trim()}");
         return Ccusage.ParseVersion(said.Out);
     }
 
-    /// <summary>One period's sessions. A failure or a timeout (60 s) with fetched prices is tried once more with
-    /// ccusage's built-in ones (no network on waking, say), which then hold for the rest of the run; the report says
-    /// which it used.</summary>
-    private static List<SessionCost> Sessions(string exe, Config config, CliHost host, DateOnly from, DateOnly to, string? zone, ref bool offline, Action<string> log)
+    /// <summary>One ccusage call, its timeout capped by the run's deadline (when there is one): a call cut short by it
+    /// is the run running out of time, not a timeout of the call's own.</summary>
+    private static ProcessResult Call(CliHost host, RunDeadline? deadline, string exe, IReadOnlyList<string> args,
+        IReadOnlyDictionary<string, string> environment, TimeSpan perCall)
     {
-        var environment = Ccusage.Environment(config);
-        if (!offline)
+        if (deadline is null)
+            return host.Start(exe, args, environment, perCall);
+        var timeout = deadline.Timeout(perCall, out var capped);
+        try
         {
-            string why;
-            try
-            {
-                var fetched = host.Start(exe, Ccusage.SessionArgs(from, to, false, zone), environment, Ccusage.FetchedTimeout);
-                if (fetched.Code == 0)
-                    return Ccusage.ParseSessions(fetched.Out);
-                why = $"ccusage failed with fetched prices ({fetched.Code}: {FirstLine(fetched.Err)})";
-            }
-            catch (TimeoutException)
-            {
-                why = $"ccusage didn't answer in {Ccusage.FetchedTimeout.TotalSeconds:0} s with fetched prices";
-            }
-            log(why + "; using its built-in prices for this run");
-            offline = true;
+            return host.Start(exe, args, environment, timeout);
         }
-        var result = host.Start(exe, Ccusage.SessionArgs(from, to, true, zone), environment, Ccusage.OfflineTimeout);
-        if (result.Code != 0)
-            throw new InvalidDataException($"ccusage failed ({result.Code}): {FirstLine(result.Err)}");
-        return Ccusage.ParseSessions(result.Out);
+        catch (TimeoutException) when (capped)
+        {
+            throw deadline.OutOfTime();
+        }
+    }
+
+    /// <summary>Asks ccusage for periods' sessions within the run's deadline, counting the calls. With fetched prices
+    /// (offline = false), a failure, or a first call that doesn't answer in 60 s, is tried once more with ccusage's
+    /// built-in prices (no network on waking, say), which then hold for the rest of the run; the report says which it
+    /// used. Only the first call has the 60 s timer: by the second, ccusage has fetched (and cached) the prices, or
+    /// given up by itself after about 10 s.</summary>
+    private sealed class Asker(string exe, Config config, CliHost host, RunDeadline deadline, Action<string> log)
+    {
+        public bool Offline { get; private set; } = config.Offline;
+        public int Calls { get; private set; }
+
+        public List<SessionCost> Sessions(DateOnly from, DateOnly to, string? zone = null)
+        {
+            var sessions = Ask(from, to, zone);
+            deadline.Done++;
+            return sessions;
+        }
+
+        private List<SessionCost> Ask(DateOnly from, DateOnly to, string? zone)
+        {
+            var environment = Ccusage.Environment(config);
+            if (!Offline)
+            {
+                var first = Calls == 0;
+                string why;
+                try
+                {
+                    Calls++;
+                    var fetched = Call(host, deadline, exe, Ccusage.SessionArgs(from, to, false, zone), environment,
+                        first ? Ccusage.FetchedTimeout : Ccusage.OfflineTimeout);
+                    if (fetched.Code == 0)
+                        return Ccusage.ParseSessions(fetched.Out);
+                    why = $"ccusage failed with fetched prices ({fetched.Code}: {FirstLine(fetched.Err)})";
+                }
+                catch (TimeoutException) when (first)
+                {
+                    why = $"ccusage didn't answer in {Ccusage.FetchedTimeout.TotalSeconds:0} s with fetched prices";
+                }
+                log(why + "; using its built-in prices for this run");
+                Offline = true;
+            }
+            Calls++;
+            var result = Call(host, deadline, exe, Ccusage.SessionArgs(from, to, true, zone), environment, Ccusage.OfflineTimeout);
+            if (result.Code != 0)
+                throw new InvalidDataException($"ccusage failed ({result.Code}): {FirstLine(result.Err)}");
+            return Ccusage.ParseSessions(result.Out);
+        }
     }
 
     private static string FirstLine(string text) =>
         text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).FirstOrDefault() ?? "(it said nothing)";
 
-    private static int Collect(Config config, CliHost host)
+    /// <summary>The kept months, and a line for the log when there are none to use (no file yet, or one that can't be
+    /// read, which is moved aside rather than written over).</summary>
+    private static (Dictionary<string, KeptMonth> Kept, string? Said) LoadKept(string path, int months)
+    {
+        try
+        {
+            var kept = KeptMonths.Read(path);
+            return (kept, File.Exists(path) ? null
+                : $"kept months: none yet ({KeptMonths.FileName} isn't there): all {months} months asked of ccusage, from the logs Claude Code "
+                  + "still has, and each closed month kept from this run");
+        }
+        catch (Exception error) when (error is InvalidDataException or IOException or UnauthorizedAccessException)
+        {
+            var aside = error is InvalidDataException ? KeptMonths.MoveAside(path) : null;
+            return ([], $"kept months: {path} can't be read ({error.Message})"
+                        + (aside is not null ? $"; moved aside to {Path.GetFileName(aside)}" : "")
+                        + $": all {months} months asked of ccusage, from the logs Claude Code still has (a month whose logs have gone may be lower than it was)");
+        }
+    }
+
+    private static int Collect(Config config, CliHost host, bool refreshMonths = false)
     {
         var log = Logger.Create(config.LogFile, null, clock: host.Now);
         if (!config.Enabled)
@@ -221,12 +291,16 @@ public static class Cli
             return 0;
         }
         var clock = Stopwatch.StartNew();
+        // The run's deadline: every ccusage call ends inside the task's time limit, measured in time awake from the
+        // start of the run (settling's waits and earlier tries included).
+        var deadline = new RunDeadline(host.Elapsed, TaskTimeLimit);
         var exe = CcusagePath(config, host);
-        var version = CcusageVersion(exe, config, host);
+        var version = CcusageVersion(exe, config, host, deadline);
         var now = host.Now();
+        var keptAt = now.ToString("yyyy-MM-ddTHH:mm:ss", En);
         var today = DateOnly.FromDateTime(now);
-        var offline = config.Offline;
         var limit = LimitWeek(config, host, log);
+        var ask = new Asker(exe, config, host, deadline, log);
 
         // A session's log is read once, however many months it appears in.
         var known = new Dictionary<string, SessionInfo>(StringComparer.Ordinal);
@@ -238,13 +312,53 @@ public static class Cli
             return info;
         }
 
+        var ranges = Report.MonthRanges(today, config.Months);
+        var keptPath = KeptMonths.PathFor(config);
+        var (kept, keptSaid) = LoadKept(keptPath, config.Months);
+        if (keptSaid is not null)
+            log(keptSaid);
+        // What the run asks ccusage: the months not kept (all of them with --refresh-months), today, the last 7 days
+        // and the limit week.
+        var asked = ranges.Count(r => refreshMonths || !kept.ContainsKey(r.Label));
+        deadline.Total = asked + 2 + (limit is null ? 0 : 1);
+
+        var keptNow = new Dictionary<string, KeptMonth>(StringComparer.Ordinal);
+        var newlyKept = new List<string>();
+        var priced = new List<(IReadOnlyList<SessionCost> Sessions, bool Kept)>();
         var months = new JsonArray();
-        foreach (var (label, from, to) in Report.MonthRanges(today, config.Months))
-            months.Add((JsonNode)Report.Period(config, label, Sessions(exe, config, host, from, to, null, ref offline, log), Info));
-        var day = Report.Period(config, today.ToString("yyyy-MM-dd", En), Sessions(exe, config, host, today, today, null, ref offline, log), Info);
+        foreach (var (label, from, to) in ranges)
+        {
+            var closed = KeptMonths.Closed(from, today);
+            if (!refreshMonths && kept.TryGetValue(label, out var month))
+            {
+                keptNow[label] = month;
+            }
+            else
+            {
+                var fresh = ask.Sessions(from, to).Select(s => new KeptSession(s, Info(s))).ToList();
+                if (!closed)
+                {
+                    months.Add((JsonNode)Report.Period(config, label, [.. fresh.Select(s => s.Cost)], Info));
+                    priced.Add(([.. fresh.Select(s => s.Cost)], false));
+                    continue;
+                }
+                var sessions = kept.TryGetValue(label, out var before) ? KeptMonths.Merge(before.Sessions, fresh) : fresh;
+                month = new KeptMonth(label, keptAt, version, ask.Offline ? "built-in" : "fetched", sessions);
+                keptNow[label] = month;
+                newlyKept.Add(label);
+            }
+            var infos = month.Sessions.ToDictionary<KeptSession, SessionCost, SessionInfo>(s => s.Cost, s => s.Info, ReferenceEqualityComparer.Instance);
+            months.Add((JsonNode)Report.Period(config, label, [.. month.Sessions.Select(s => s.Cost)], s => infos[s], [new("kept", month.Kept)]));
+            priced.Add(([.. month.Sessions.Select(s => s.Cost)], !newlyKept.Contains(label)));
+        }
+        var daySessions = ask.Sessions(today, today);
+        var day = Report.Period(config, today.ToString("yyyy-MM-dd", En), daySessions, Info);
         var (weekFrom, weekTo) = Report.WeekRange(today);
-        var week = Report.Period(config, "last 7 days", Sessions(exe, config, host, weekFrom, weekTo, null, ref offline, log), Info,
+        var weekSessions = ask.Sessions(weekFrom, weekTo);
+        var week = Report.Period(config, "last 7 days", weekSessions, Info,
             [new("from", weekFrom.ToString("yyyy-MM-dd", En)), new("to", weekTo.ToString("yyyy-MM-dd", En))]);
+        priced.Add((daySessions, false));
+        priced.Add((weekSessions, false));
         JsonObject? limitWeek = null;
         if (limit is { Window: var w })
         {
@@ -261,32 +375,75 @@ public static class Cli
                 header.Add(new("used", used.Percent));
                 header.Add(new("used_read", Local(used.Read, host).ToString("yyyy-MM-ddTHH:mm:ss", En)));
             }
-            limitWeek = Report.Period(config, "limit week", Sessions(exe, config, host, w.Since, w.Until, w.Zone, ref offline, log), Info, header);
+            var limitSessions = ask.Sessions(w.Since, w.Until, w.Zone);
+            priced.Add((limitSessions, false));
+            limitWeek = Report.Period(config, "limit week", limitSessions, Info, header);
             if (limit.Value.Used is { } usedNow)
                 Report.AddUsedShares(limitWeek, usedNow.Percent);
         }
 
+        var unpriced = Unpriced(priced);
         var report = new JsonObject
         {
             ["written"] = now.ToString("yyyy-MM-ddTHH:mm:ss", En),
             ["tool"] = Version,
             ["ccusage"] = version,
-            ["prices"] = offline ? "ccusage's built-in" : "fetched by ccusage",
+            ["prices"] = ask.Offline ? "ccusage's built-in" : "fetched by ccusage",
             ["cost_is"] = "US dollars at API prices: what the tokens would cost on the API, not what a subscription charges",
             ["today"] = day,
             ["week"] = week,
         };
         if (limitWeek is not null)
             report["limit_week"] = limitWeek;
+        if (unpriced.Count > 0)
+            report["unpriced"] = new JsonArray([.. unpriced.Select(u => (JsonNode?)u.Model)]);
         report["months"] = months;
         Report.Save(config.OutputFile, report);
+
+        // The kept months: those kept or read again by this run added, and any now outside `months` dropped. Never
+        // the reason a run fails (the report is written): a month not kept is asked again next run.
+        var dropped = kept.Keys.Where(k => !keptNow.ContainsKey(k)).Order(StringComparer.Ordinal).ToList();
+        if (newlyKept.Count > 0 || dropped.Count > 0)
+        {
+            try
+            {
+                KeptMonths.Write(keptPath, keptNow.Values);
+                foreach (var label in newlyKept)
+                {
+                    var m = keptNow[label];
+                    log($"kept months: {label} {(kept.ContainsKey(label) ? "read again" : "kept")} ({m.Sessions.Count} session{(m.Sessions.Count == 1 ? "" : "s")}, "
+                        + $"{Money(Math.Round(m.Sessions.Sum(s => s.Cost.Cost), 2))}, ccusage {m.Ccusage}, {m.Prices} prices): not asked of ccusage again");
+                }
+                if (dropped.Count > 0)
+                    log($"kept months: {string.Join(", ", dropped)} dropped, outside months = {config.Months}");
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                log($"kept months: couldn't write {keptPath} ({FailureText.Line(error)}); its months are asked again next run");
+            }
+        }
+
+        if (unpriced.Count > 0)
+        {
+            var onlyKept = unpriced.All(u => u.OnlyKept);
+            var zero = $"priced at $0: {string.Join(", ", unpriced.Select(u => $"{u.Model} ({u.Tokens.ToString("#,##0", En)} tokens)"))}: "
+                       + (onlyKept
+                           ? "in kept months only, priced by the ccusage that kept them; `claude-usage run --refresh-months` prices them again once a ccusage that knows them ships"
+                           : $"unknown to ccusage {version}'s prices; `claude-usage upstream` says whether a newer one is out");
+            host.Out.WriteLine(zero);
+            log(zero);
+        }
+
         var thisMonth = (JsonObject)months[0]!;
         var top = (week["by_model"] as JsonArray ?? []).OfType<JsonObject>().Take(2)
             .Select(m => $"{ShortModel((string?)m["model"] ?? "")} {Percent(m["share"])}").ToList();
+        var keptCount = keptNow.Count - newlyKept.Count;
         var done = $"{thisMonth["period"]}: {Money(thisMonth["cost"])} ({Money(thisMonth[Report.Interactive])} yours, "
                    + $"{Money(thisMonth[Report.Unattended])} unattended) in {thisMonth["sessions"]} sessions; last 7 days {Money(week["cost"])}"
                    + (top.Count > 0 ? $" ({string.Join(", ", top)})" : "") + $"; today {Money(day["cost"])}. "
-                   + $"ccusage {version}, in {clock.Elapsed.TotalSeconds:0} s. Written to {config.OutputFile}";
+                   + $"ccusage {version}, {ask.Calls} {(ask.Calls == 1 ? "call" : "calls")}"
+                   + (keptCount > 0 ? $" ({keptCount} kept {(keptCount == 1 ? "month" : "months")} not asked)" : "")
+                   + $" in {clock.Elapsed.TotalSeconds:0} s. Written to {config.OutputFile}";
         host.Out.WriteLine(done);
         log(done);
 
@@ -312,6 +469,27 @@ public static class Cli
             }
         }
         return 0;
+    }
+
+    /// <summary>The models with tokens but no cost across the report's periods (a model ccusage's prices don't know
+    /// costs $0), each with its tokens (the most in any one period) and whether it's only in kept months.</summary>
+    internal static List<(string Model, long Tokens, bool OnlyKept)> Unpriced(IEnumerable<(IReadOnlyList<SessionCost> Sessions, bool Kept)> periods)
+    {
+        var found = new Dictionary<string, (long Tokens, bool OnlyKept)>(StringComparer.Ordinal);
+        foreach (var (sessions, isKept) in periods)
+        {
+            var models = sessions.SelectMany(s => s.Models).GroupBy(m => m.Model, StringComparer.Ordinal);
+            foreach (var model in models)
+            {
+                var tokens = model.Sum(m => m.Tokens);
+                if (tokens <= 0 || model.Sum(m => m.Cost) > 0)
+                    continue;
+                found[model.Key] = found.TryGetValue(model.Key, out var was)
+                    ? (Math.Max(was.Tokens, tokens), was.OnlyKept && isKept)
+                    : (tokens, isKept);
+            }
+        }
+        return [.. found.OrderBy(f => f.Key, StringComparer.Ordinal).Select(f => (f.Key, f.Value.Tokens, f.Value.OnlyKept))];
     }
 
     private readonly record struct Used(double Percent, DateTimeOffset Read);
@@ -733,6 +911,9 @@ public static class Cli
                     break;
                 case ("show", "--json"):
                     options.Json = true;
+                    break;
+                case ("run", "--refresh-months"):
+                    options.RefreshMonths = true;
                     break;
                 default:
                     if (arg.StartsWith('-') && arg != "-")

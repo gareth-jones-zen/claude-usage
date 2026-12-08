@@ -41,14 +41,18 @@ public sealed class Sandbox : IDisposable
     public Func<string, ProcessResult> Answer { get; set; } = _ => new ProcessResult(0, "{\"sessions\":[],\"totals\":{}}", "");
     public string Registry { get; set; } = Latest("20.1.2");
 
-    public Sandbox(string extra = "")
+    public Sandbox(string extra = "", int months = 2)
     {
         Directory.CreateDirectory(Root);
         File.WriteAllText(Path.Combine(Root, "ccusage.exe"), "");
-        File.WriteAllText(ConfigPath,
-            "months = 2\nnotify = true\noutput_file = \"usage.json\"\nlog_file = \"log.txt\"\nstate_file = \"state.json\"\n"
-            + "claude_dir = \"claude\"\nccusage_exe = \"ccusage.exe\"\n" + extra);
+        Settings(extra, months);
     }
+
+    /// <summary>Writes the settings file again (a changed [[group]] or months between runs, say).</summary>
+    public void Settings(string extra = "", int months = 2) =>
+        File.WriteAllText(ConfigPath,
+            $"months = {months}\nnotify = true\noutput_file = \"usage.json\"\nlog_file = \"log.txt\"\nstate_file = \"state.json\"\n"
+            + "claude_dir = \"claude\"\nccusage_exe = \"ccusage.exe\"\n" + extra);
 
     public static string Latest(string version) =>
         "{\"name\":\"@ccusage/ccusage-win32-x64\",\"version\":\"" + version + "\",\"dist\":{\"tarball\":\"https://registry.npmjs.org/t-"
@@ -58,6 +62,12 @@ public sealed class Sandbox : IDisposable
     public Completed ProbeAnswer { get; set; } = new(1, "", "Not logged in\n");
     public FakeClaude Claude { get; } = new();
     public List<TimeSpan> Timeouts { get; } = [];
+    /// <summary>The run's time awake, made up: each ccusage session call adds <see cref="CallTakes"/>, or its timeout
+    /// if that's shorter (and then the call times out).</summary>
+    public TimeSpan Elapsed { get; set; }
+    public TimeSpan CallTakes { get; set; }
+    public string KeptFile => Path.Combine(Root, KeptMonths.FileName);
+    public string LogText => File.Exists(Path.Combine(Root, "log.txt")) ? File.ReadAllText(Path.Combine(Root, "log.txt")) : "";
 
     public static readonly TimeZoneInfo London = TimeZoneInfo.FindSystemTimeZoneById("GMT Standard Time");
 
@@ -72,13 +82,22 @@ public sealed class Sandbox : IDisposable
         Env = name => name == "LOCALAPPDATA" ? Root : name == "APPDATA" ? Root : name == "USERPROFILE" ? Root : null,
         Now = () => Now,
         Zone = London,
+        Elapsed = () => Elapsed,
         Start = (exe, args, environment, timeout) =>
         {
             var line = string.Join(" ", args);
             Calls.Add(line);
             Environments.Add(environment);
             Timeouts.Add(timeout);
-            return line == "--version" ? new ProcessResult(0, "ccusage 20.1.2\n", "") : Answer(line);
+            if (line == "--version")
+                return new ProcessResult(0, "ccusage 20.1.2\n", "");
+            if (CallTakes > timeout)
+            {
+                Elapsed += timeout;
+                throw new TimeoutException($"ccusage.exe {line} didn't finish in {timeout.TotalSeconds:0} s.");
+            }
+            Elapsed += CallTakes;
+            return Answer(line);
         },
         FindClaude = () => @"C:\fake\claude.cmd",
         Claude = Claude.With(() => ProbeAnswer),
@@ -206,7 +225,7 @@ public class ClaudeUsageTests
         Assert.Equal(0.5, kinds["unknown"], 2);
         Assert.Equal(["opus", "sonnet", "haiku"], ((JsonArray)november["by_model"]!).Select(m => (string?)m!["model"]));
         Assert.Equal(3.0, report["today"]!["cost"]!.GetValue<double>(), 2);
-        Assert.Contains("2026-11: $18.25 ($14.00 yours, $3.75 unattended) in 5 sessions; last 7 days $0.00; today $3.00. ccusage 20.1.2, in ", box.Out.ToString());
+        Assert.Contains("2026-11: $18.25 ($14.00 yours, $3.75 unattended) in 5 sessions; last 7 days $0.00; today $3.00. ccusage 20.1.2, 4 calls in ", box.Out.ToString());
     }
 
     [Fact]
@@ -225,7 +244,7 @@ public class ClaudeUsageTests
     [Fact]
     public void A_failure_with_fetched_prices_is_tried_again_with_the_built_in_ones()
     {
-        using var box = new Sandbox();
+        using var box = new Sandbox("offline = false\n");
         box.Answer = line => line.Contains("--offline") ? new ProcessResult(0, Sandbox.Sessions(), "") : new ProcessResult(1, "", "couldn't fetch prices\n");
         Assert.Equal(0, box.Run("run"));
         Assert.Equal("ccusage's built-in", (string?)box.Report()["prices"]);
