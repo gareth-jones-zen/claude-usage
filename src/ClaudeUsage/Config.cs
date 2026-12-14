@@ -45,7 +45,7 @@ public sealed class Config
         "# The limit week (since your plan's weekly limit last reset) is read by `claude-usage limits`, a one-word\n" +
         "# headless Haiku call; run it once, and a run repeats it each week. Only if that can't read it:\n" +
         "# week_resets = \"Thu 18:00\"         # when the weekly limit resets, as /usage shows it (local time, on the hour)\n" +
-        "# limits_file = \"...\"               # a statusline's record of Claude Code's rate_limits, read when under an hour old\n" +
+        "# limits_file = \"...\"               # the status line's record of Claude Code's rate_limits (`statusline` writes it)\n" +
         "\n" +
         "[schedule]                          # when the task runs (background-tools-lib's shared keys)\n" +
         "daily_at = \"07:30\"\n" +

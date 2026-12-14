@@ -28,6 +28,10 @@ public sealed class CliHost
         "Works out what Claude Code has used, for the assistant's screen (claude-usage run).");
     public string ProgramDir { get; init; } = AppContext.BaseDirectory;
     public bool Lock { get; init; } = true;
+    /// <summary>What Claude Code gave the status line on stdin (null: stdin is a console, not a pipe).</summary>
+    public Func<string?> Stdin { get; init; } = Cli.ReadStdin;
+    /// <summary>The status line's wait between tries at replacing its record.</summary>
+    public Action<TimeSpan> Sleep { get; init; } = Thread.Sleep;
     /// <summary>The run's time awake so far (an AwakeClock started with the host), as Task Scheduler's limit counts
     /// it: the retries' guard and the run's deadline both measure against it.</summary>
     public Func<TimeSpan> Elapsed { get; init; }
@@ -52,7 +56,7 @@ public static class Cli
     public const string TaskName = "claude-usage run";
     public const string BackgroundExe = "claude-usage-background.exe";
 
-    private const string Usage = "usage: claude-usage [-h] [--version] [--config CONFIG] {run,show,limits,upstream,autostart,config} ...";
+    private const string Usage = "usage: claude-usage [-h] [--version] [--config CONFIG] {run,show,limits,statusline,upstream,autostart,config} ...";
 
     // Explicit "\n" throughout (a raw literal would take the .cs file's line endings).
     public const string Help =
@@ -66,6 +70,8 @@ public static class Cli
         "    claude-usage show               the last report as a table (--folders: what's in \"Other\"; --json)\n" +
         "    claude-usage limits             read when the plan's weekly limit resets, and how much is used (a one-word\n" +
         "                                    headless Haiku call); a run repeats it each week\n" +
+        "    claude-usage statusline         Claude Code's status line: prints the model, the 5-hour and weekly limits and\n" +
+        "                                    the folder, and keeps the limits in limits_file for the limit week\n" +
         "    claude-usage upstream           is there a newer ccusage than the one shipped? (asks npm's registry)\n" +
         "    claude-usage autostart on       run daily and at logon (off, restart, status)\n" +
         "    claude-usage config             create the settings file (if missing) and say where it is\n\n" +
@@ -74,7 +80,7 @@ public static class Cli
         "  --version        show program's version number and exit\n" +
         "  --config CONFIG  settings file (default %APPDATA%\\claude-usage\\config.toml)\n";
 
-    private static readonly string[] Commands = ["run", "show", "limits", "upstream", "autostart", "config"];
+    private static readonly string[] Commands = ["run", "show", "limits", "statusline", "upstream", "autostart", "config"];
     private static readonly CultureInfo En = CultureInfo.InvariantCulture;
 
     public static string Version =>
@@ -126,6 +132,9 @@ public static class Cli
             return 2;
         }
 
+        if (options.Command == "statusline")
+            return StatuslineLine(options, host);
+
         Config? config = null;
         try
         {
@@ -174,6 +183,55 @@ public static class Cli
                 Failed(config, host, error, now: error is InvalidDataException);
             return 1;
         }
+    }
+
+    /// <summary>Claude Code's status line (0.4.0; <see cref="Statusline"/>): the line on stdout, the record kept in
+    /// <c>limits_file</c> when the settings name one. It never fails (exit 0; "usage: ?" when the input isn't JSON),
+    /// never logs and takes no lock: Claude Code runs it every refresh in every open session, and a status line that
+    /// errors shows nothing. Settings that can't be read still give the line, with no record kept.</summary>
+    private static int StatuslineLine(Options options, CliHost host)
+    {
+        try
+        {
+            var input = host.Stdin();
+            if (input is null)
+            {
+                host.Out.WriteLine(Statusline.Unknown + " (Claude Code runs this, with its status line's JSON on stdin)");
+                return 0;
+            }
+            var data = Statusline.Parse(input);
+            if (data is null)
+            {
+                host.Out.WriteLine(Statusline.Unknown);
+                return 0;
+            }
+            string? file = null;
+            try
+            {
+                file = ClaudeUsage.Config.Load(options.Config, host.Env).LimitsFile;
+            }
+            catch (Exception error) when (error is UsageException or IOException or UnauthorizedAccessException)
+            {
+                // no settings, no record: the line is still worth having
+            }
+            if (file is not null)
+                Statusline.Save(file, data, NowAt(host), host.Sleep);
+            host.Out.WriteLine(Statusline.Line(data, host.Zone));
+        }
+        catch (Exception)
+        {
+            host.Out.WriteLine(Statusline.Unknown);
+        }
+        return 0;
+    }
+
+    /// <summary>stdin as UTF-8 (Claude Code writes UTF-8 whatever the console's code page); null when it's a console.</summary>
+    public static string? ReadStdin()
+    {
+        if (!Console.IsInputRedirected)
+            return null;
+        using var reader = new StreamReader(Console.OpenStandardInput(), new System.Text.UTF8Encoding(false));
+        return reader.ReadToEnd();
     }
 
     /// <summary>The ccusage binary: the settings', else the one beside this exe.</summary>

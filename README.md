@@ -13,6 +13,8 @@ claude-usage run                work it out and write the report file (the sched
                                 --refresh-months: read the kept months again too)
 claude-usage show               the last report as a table (--folders: what's in "Other"; --json)
 claude-usage limits             read when the plan's weekly limit resets, and how much is used (a one-word Haiku call)
+claude-usage statusline         Claude Code's status line: the model, the limits and the folder, and the limits kept
+                                in limits_file for the limit week (0.4.0)
 claude-usage upstream           is there a newer ccusage than the one shipped? (asks npm's registry)
 claude-usage autostart on       run daily and at logon (off, restart, status)
 claude-usage config             create the settings file (if missing) and say where it is
@@ -75,10 +77,10 @@ Shares are of cost at API prices, this PC's Claude Code only.
 
 **Where the reset comes from, in order:**
 
-1. **A statusline's record** (`limits_file`), when it was written in the last hour: a JSON file holding Claude Code's
-   statusline `rate_limits`, as `{"read_at": <epoch s>, "rate_limits": {"seven_day": {"resets_at": <epoch s>,
-   "used_percentage": 57}}}` (without `read_at`, the file's modified time). Optional: only if your statusline already
-   writes one. Free, and the freshest percentage; it's kept as the stored reading too.
+1. **The status line's record** (`limits_file`), when it was written in the last hour: a JSON file holding Claude
+   Code's status line `rate_limits`, as `{"read_at": <epoch s>, "rate_limits": {"seven_day": {"resets_at": <epoch s>,
+   "used_percentage": 57}}}` (without `read_at`, the file's modified time). **`claude-usage statusline` writes it**
+   (below), or a status line of your own can. Free, and the freshest percentage; it's kept as the stored reading too.
 2. **The probe's reading.** `claude-usage limits` runs `claude -p --model haiku --output-format stream-json --verbose
    --tools ""` with a one-word prompt (a negligible part of a plan's limit) and reads the `rate_limit_event` line's
    `rate_limit_info.unifiedWindows.seven_day` (`resetsAt` in epoch seconds, `utilization` from 0 to 1). It stores what
@@ -96,6 +98,54 @@ stored, the limit week comes from the next source or is left out, and nothing fa
 npm's `claude.cmd` is run through to the `claude.exe` it names (background-tools-lib's `ClaudeRunner.Which`); while
 Claude Code's auto-updater has that exe out, the probe counts it as no `claude` for that run, with no wait, so a run
 still finishes inside the task's limit.
+
+### The status line (0.4.0)
+
+**`claude-usage statusline` is a status line for Claude Code** that keeps the record above. In
+`~/.claude/settings.json`:
+
+```json
+"statusLine": { "type": "command", "command": "\"C:/Users/you/AppData/Local/Programs/claude-usage/claude-usage.exe\" --config \"C:/path/to/claude-usage.toml\" statusline", "refreshInterval": 60 }
+```
+
+It prints one line, `Opus | 5h 12% (resets 1406) | 7d All 22% Opus 30% (resets 18/12 0900) 📁 C:\work\example`:
+the model, the 5-hour window, the weekly window with any per-model weekly windows Claude Code reports
+(`seven_day_<model>`, or a nested map), their resets in local time, and the folder. Before a session's first reply
+Claude Code sends no limits, and it says `usage: not reported`.
+
+- **The record goes to `limits_file`**; with none set, or settings that don't load, it still prints the line and keeps
+  no record.
+- **It never fails:** exit 0 always, `usage: ?` when stdin isn't JSON, nothing logged, no lock taken (Claude Code runs
+  it on every refresh in every open session; a status line that errors shows nothing). Native AOT, so it starts in
+  tens of milliseconds.
+
+**The record, and the rules any writer keeps** (this one does; a status line of your own should too):
+
+```json
+{"read_at": 1797242400.24, "session_id": "...", "present": true,
+ "rate_limits": {"five_hour": {"used_percentage": 12, "resets_at": 1797250000}, "seven_day": {"used_percentage": 22, "resets_at": 1797584400}},
+ "rate_limit_keys": ["five_hour", "seven_day"]}
+```
+
+- `read_at` is epoch seconds, a fraction allowed; `rate_limits` is Claude Code's `rate_limits` as given (its windows);
+  only `rate_limits.seven_day` (`resets_at`, `used_percentage`) and `read_at` are read here. `present` and
+  `rate_limit_keys` are for whoever looks at the file.
+- **Replace it whole through a temp file beside it** (`<limits_file>.<pid>.tmp`, then a move over the record), so a
+  reader never sees half a file.
+- **Retry the replace, then always delete the temp file.** Every open session runs the status line, and a replace
+  (`File.Move` with overwrite, Python's `os.replace`: Windows' `MoveFileEx`) fails with access denied while another
+  session's replace onto the same file is in flight, or while any reader has the file open, even one that shares
+  delete. Up to five tries, 20, 40, 60 and 80 ms apart, took four writers in a tight loop from 18% failed
+  replaces to under 0.1%. When every try fails, the last good record stands (another session or the next refresh
+  writes within a minute; readers allow an hour), and the temp file is deleted, not left behind.
+- **Don't blank a good record:** no limits on stdin (a session before its first reply), and a `seven_day` reading under
+  an hour old already there: no write. With no record, or an old one, it writes (`present: false`), so an account
+  that never gets limits still shows.
+- **Don't rewrite the same numbers:** the same `rate_limits` as the record, under a minute old: no write. Several
+  sessions then write about once a minute between them, which shrinks the race at its source.
+- **Readers open it with share-delete** (`FileShare.ReadWrite | FileShare.Delete` in .NET), as this tool's reader does,
+  and hold it only for the read: a reader that doesn't share delete turns a writer's rename or delete into a sharing
+  violation; one that does only makes a replace landing mid-read wait for its retry.
 
 **The file** (`output_file`, by default `%LOCALAPPDATA%\claude-usage\usage.json`), replaced whole on each run:
 
@@ -213,7 +263,7 @@ settings with other tools, as theirs do.
 | `notify` | `true` | A Windows notification when a run can't work (below) |
 | `settle_minutes` | `5` | Top level, usually from the base file: how long after a wake or logon a failure is retried quietly (below); 0 to 60, 0 off |
 | `week_resets` | none | When the plan's weekly limit resets, as `/usage` shows it: `"Thu 18:00"` (a day, or the day in full, and a local time on the hour; minutes other than `:00` are an error, as the limit week is aligned to whole hours). The last resort for the limit week (above) |
-| `limits_file` | none | A statusline's record of Claude Code's `rate_limits`, read when under an hour old (above) |
+| `limits_file` | none | The status line's record of Claude Code's `rate_limits`: read when under an hour old, and written by `statusline` (above) |
 | `[schedule]` | `daily_at = "07:30"`, `at_logon = true` | background-tools-lib's shared keys |
 | `[[group]]` | none | `name`, and `folders`: patterns (regular expressions, case ignored). In TOML, single quotes keep backslashes: `folders = ['[\\/]source[\\/]repos[\\/]']` |
 | `[upstream]` | `check = false` | For the maintainer (below) |
